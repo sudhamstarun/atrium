@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -384,35 +383,17 @@ async def chat(request: Request, body: ChatRequest) -> EventSourceResponse:
                         },
                     )
 
-                    t0 = time.monotonic()
-                    if tool_def is None:
-                        status = "error"
-                        tool_result: Any = {"error": f"Unknown tool: {raw_name}"}
-                    else:
-                        try:
-                            tool_result = await tool_def.handler(parsed_args)
-                            status = "ok"
-                        except Exception as exc:
-                            logger.exception("Tool %s failed", display_name)
-                            status = "error"
-                            tool_result = {"error": str(exc)}
-                    duration_ms = int((time.monotonic() - t0) * 1000)
-
-                    await record_audit(
-                        db,
+                    outcome = await registry.execute_tool(
+                        raw_name,
+                        parsed_args,
+                        db=db,
                         actor="chat:user",
-                        module=tool_def.module if tool_def else None,
-                        action="tool.executed",
-                        target_type="tool",
-                        target_id=display_name,
-                        status=status,
-                        detail={
-                            "call_id": call_id,
-                            "read_only": tool_def.read_only if tool_def else None,
-                            "arguments": parsed_args,
-                            "duration_ms": duration_ms,
-                        },
+                        conversation_id=conversation_id,
+                        call_id=call_id,
                     )
+                    status = outcome["status"]
+                    tool_result = outcome["result"]
+                    duration_ms = outcome["duration_ms"]
 
                     yield _sse_event(
                         "tool_result",

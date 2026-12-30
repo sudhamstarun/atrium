@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -24,15 +25,33 @@ class Settings(BaseSettings):
 
     ollama_url: str = "http://127.0.0.1:11434"
     model: str = "qwen4:latest"
+    fast_model: str = "gemma4:e4b"
+    fast_model_think: bool = False
     ollama_timeout_seconds: float = Field(default=120.0, gt=0)
 
     db_path: Path = Path("data/atrium.db")
 
-    # Secret management: macOS Keychain first, explicit env/.env fallback second.
+    # Secret management: 1Password (`op`) by default, `env` for hermetic pytest/offline dev.
+    secrets_backend: Literal["op", "env"] = "op"
+    op_vault: str = "Atrium"
+    op_api_token_ref: str = "op://Atrium/Atrium API/token"
+    op_ms_client_id_ref: str = "op://Atrium/Microsoft Entra/client_id"
+
+    # Legacy Phase 1 keyring fallback settings (retained for backwards compatibility).
     keyring_service: str = "atrium"
     keyring_username: str = "api_token"
     keyring_enabled: bool = True
     api_token: str | None = None
+
+    # MCP server
+    mcp_enabled: bool = True
+
+    # Mail pillar (strictly read-only)
+    mail_enabled: bool = True
+    mail_sync_interval_seconds: float = Field(default=0.0, ge=0.0)
+    mail_lookback_days: int = Field(default=7, ge=1, le=90)
+    mail_max_messages_per_run: int = Field(default=30, ge=1, le=200)
+    mail_max_body_chars: int = Field(default=1500, ge=200, le=20000)
 
     max_tool_iterations: int = Field(default=8, ge=1, le=32)
     default_system_prompt: str = (

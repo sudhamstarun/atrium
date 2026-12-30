@@ -9,15 +9,19 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI
+from starlette.routing import Route
 
 from atrium import __version__
-from atrium.api import approvals, chat, conversations, health, tools, ui
+from atrium.api import approvals, audit, chat, conversations, health, jobs, tools, ui
 from atrium.config import Settings
 from atrium.core.db import Database
 from atrium.core.llm import LLMClient
-from atrium.core.registry import AtriumModule, ModuleRegistry
+from atrium.core.registry import AtriumModule, ModuleRegistry, ResourceDef
 from atrium.core.scheduler import Scheduler
-from atrium.core.security import BearerAuthMiddleware, load_secret
+from atrium.core.secrets import SecretStore, build_secret_store
+from atrium.core.security import BearerAuthMiddleware, load_api_token
+from atrium.mcp.server import build_mcp_http_app
+from atrium.modules.mail.module import MailModule, ProviderFactory
 from atrium.modules.system import SystemModule
 
 logger = logging.getLogger(__name__)
@@ -28,6 +32,8 @@ def create_app(
     *,
     extra_modules: list[AtriumModule] | None = None,
     llm_transport: httpx.AsyncBaseTransport | None = None,
+    secret_store: SecretStore | None = None,
+    mail_provider_factory: ProviderFactory | None = None,
 ) -> FastAPI:
     """Construct the Atrium FastAPI app with optional test overrides."""
     cfg = settings or Settings()
@@ -38,6 +44,8 @@ def create_app(
         db = Database(cfg.db_path)
         await db.connect()
 
+        secrets = secret_store or build_secret_store(cfg)
+
         llm = LLMClient(
             base_url=cfg.ollama_url,
             timeout_seconds=cfg.ollama_timeout_seconds,
@@ -45,40 +53,71 @@ def create_app(
         )
         await llm.start()
 
-        api_token = load_secret(
-            cfg.keyring_username,
-            service=cfg.keyring_service,
-            env_fallback=cfg.api_token,
-            keyring_enabled=cfg.keyring_enabled,
-        )
+        api_token = await load_api_token(secrets, cfg)
         if not api_token:
             logger.warning(
-                "No Atrium API token found in Keychain (service=%r) or ATRIUM_API_TOKEN. "
-                "/v1/* routes will fail closed with HTTP 503 until configured.",
-                cfg.keyring_service,
+                "No Atrium API token found at %r or ATRIUM_API_TOKEN. "
+                "/v1/* and /mcp routes will fail closed with HTTP 503 until configured.",
+                cfg.op_api_token_ref,
             )
 
         registry = ModuleRegistry()
+        scheduler_ref: list[Scheduler | None] = [None]
+
         registry.register(SystemModule(llm=llm, started_at_monotonic=started_at))
+        if cfg.mail_enabled:
+            registry.register(
+                MailModule(
+                    db=db,
+                    secret_store=secrets,
+                    settings=cfg,
+                    scheduler_getter=lambda: scheduler_ref[0],
+                    provider_factory=mail_provider_factory,
+                )
+            )
         for module in extra_modules or []:
             registry.register(module)
         registry.mount_routers(app)
 
         scheduler = Scheduler(db=db, llm=llm, registry=registry, settings=cfg)
+        scheduler_ref[0] = scheduler
+
+        registry.register_resource(
+            ResourceDef(
+                uri="atrium://jobs/recent",
+                name="Recent Jobs",
+                description="Recent background job runs and currently registered jobs.",
+                handler=lambda: _jobs_recent_snapshot(scheduler),
+            )
+        )
 
         app.state.settings = cfg
         app.state.started_at_monotonic = started_at
         app.state.db = db
+        app.state.secrets = secrets
         app.state.llm = llm
         app.state.registry = registry
         app.state.scheduler = scheduler
         app.state.api_token = api_token
 
+        session_manager = None
+        if cfg.mcp_enabled:
+            session_manager, mcp_asgi_app = build_mcp_http_app(registry=registry, db=db)
+            app.router.routes = [
+                r for r in app.router.routes if getattr(r, "path", None) not in {"/mcp", "/mcp/"}
+            ]
+            app.router.routes.append(Route("/mcp", endpoint=mcp_asgi_app))
+            app.router.routes.append(Route("/mcp/", endpoint=mcp_asgi_app))
+
         if cfg.scheduler_enabled:
             await scheduler.start()
 
         try:
-            yield
+            if session_manager is not None:
+                async with session_manager.run():
+                    yield
+            else:
+                yield
         finally:
             await scheduler.stop()
             await llm.close()
@@ -87,19 +126,28 @@ def create_app(
     app = FastAPI(
         title="Atrium",
         version=__version__,
-        description="Private, local-first personal AI home hub (Phase 1 shared baseline).",
+        description="Private, local-first personal AI home hub (Phase 2 agent-ready backend).",
         lifespan=lifespan,
     )
-    app.add_middleware(BearerAuthMiddleware, protected_prefix="/v1")
+    app.add_middleware(BearerAuthMiddleware, protected_prefixes=("/v1", "/mcp"))
 
     app.include_router(health.router)
     app.include_router(chat.router)
     app.include_router(conversations.router)
     app.include_router(tools.router)
     app.include_router(approvals.router)
+    app.include_router(jobs.router)
+    app.include_router(audit.router)
     app.include_router(ui.router)
 
     return app
+
+
+async def _jobs_recent_snapshot(scheduler: Scheduler) -> dict:
+    return {
+        "registered": scheduler.list_registered_jobs(),
+        "runs": await scheduler.list_jobs(limit=20),
+    }
 
 
 app = create_app()

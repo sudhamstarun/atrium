@@ -17,6 +17,21 @@ from atrium.core.registry import JobDef, ModuleRegistry
 logger = logging.getLogger(__name__)
 
 
+class JobAlreadyRunningError(RuntimeError):
+    """Raised when attempting to start a job that already has an active flight."""
+
+
+def _deserialize_job_row(row: dict[str, Any]) -> dict[str, Any]:
+    item = dict(row)
+    for col, key in (("payload_json", "payload"), ("result_json", "result")):
+        raw = item.pop(col, None)
+        try:
+            item[key] = json.loads(raw) if raw else None
+        except json.JSONDecodeError:
+            item[key] = raw
+    return item
+
+
 @dataclass
 class JobContext:
     """Context injected into background job handlers."""
@@ -34,6 +49,9 @@ class JobContext:
         *,
         model: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        temperature: float | None = None,
+        response_format: dict[str, Any] | None = None,
+        think: bool | None = None,
     ) -> StreamResult:
         """Run an LLM completion pinned strictly to the LOW-priority lane."""
         return await self.llm.complete_chat(
@@ -41,6 +59,32 @@ class JobContext:
             messages=messages,
             tools=tools,
             priority=Priority.LOW,
+            temperature=temperature,
+            response_format=response_format,
+            think=think,
+        )
+
+    async def complete_json(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        temperature: float = 0.0,
+        think: bool | None = None,
+    ) -> StreamResult:
+        """Run a fast structured-JSON completion pinned to the LOW GPU lane.
+
+        Defaults to `settings.fast_model` (e.g. `gemma4:e4b`), `temperature=0.0`,
+        `think=settings.fast_model_think` (False), and `response_format={"type": "json_object"}`.
+        """
+        effective_think = self.settings.fast_model_think if think is None else think
+        return await self.llm.complete_chat(
+            model=model or self.settings.fast_model,
+            messages=messages,
+            priority=Priority.LOW,
+            temperature=temperature,
+            response_format={"type": "json_object"},
+            think=effective_think,
         )
 
 
@@ -61,6 +105,7 @@ class Scheduler:
         self.settings = settings
         self._loop_tasks: list[asyncio.Task[None]] = []
         self._job_tasks: set[asyncio.Task[None]] = set()
+        self._running_jobs: set[str] = set()
         self._stop_event = asyncio.Event()
 
     async def start(self) -> None:
@@ -84,11 +129,34 @@ class Scheduler:
         await asyncio.gather(*self._loop_tasks, *self._job_tasks, return_exceptions=True)
         self._loop_tasks.clear()
         self._job_tasks.clear()
+        self._running_jobs.clear()
+
+    def get_job_def(self, full_name: str) -> JobDef | None:
+        """Look up a registered JobDef by its qualified `module.name`."""
+        return self.registry.get_job(full_name)
+
+    def is_job_running(self, full_name: str) -> bool:
+        return full_name in self._running_jobs
+
+    def list_registered_jobs(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "full_name": jd.full_name,
+                "module": jd.module,
+                "name": jd.name,
+                "description": jd.description,
+                "interval_seconds": jd.interval_seconds,
+                "run_on_startup": jd.run_on_startup,
+                "default_payload": jd.default_payload,
+                "running": jd.full_name in self._running_jobs,
+            }
+            for jd in self.registry.all_jobs()
+        ]
 
     async def _run_periodic(self, job_def: JobDef) -> None:
         assert job_def.interval_seconds is not None
         if job_def.run_on_startup:
-            await self.enqueue_job(job_def, payload=job_def.default_payload)
+            await self._try_enqueue_periodic(job_def)
         while not self._stop_event.is_set():
             try:
                 await asyncio.wait_for(
@@ -97,7 +165,13 @@ class Scheduler:
                 )
                 break
             except TimeoutError:
-                await self.enqueue_job(job_def, payload=job_def.default_payload)
+                await self._try_enqueue_periodic(job_def)
+
+    async def _try_enqueue_periodic(self, job_def: JobDef) -> None:
+        try:
+            await self.enqueue_job(job_def, payload=job_def.default_payload)
+        except JobAlreadyRunningError:
+            logger.info("Skipping periodic run of %s: previous run still active.", job_def.full_name)
 
     async def enqueue_job(
         self,
@@ -106,19 +180,27 @@ class Scheduler:
         payload: dict[str, Any] | None = None,
         priority: Priority = Priority.LOW,
     ) -> str:
-        """Persist a queued job row and schedule its execution."""
+        """Persist a queued job row and schedule execution with single-flight overlap guard."""
+        if job_def.full_name in self._running_jobs:
+            raise JobAlreadyRunningError(f"Job '{job_def.full_name}' is already running.")
+
+        self._running_jobs.add(job_def.full_name)
         job_id = new_id()
         now = utc_now_iso()
         job_payload = payload if payload is not None else dict(job_def.default_payload)
         priority_label = "high" if priority == Priority.HIGH else "low"
 
-        await self.db.execute(
-            """
-            INSERT INTO jobs (id, module, name, status, priority, payload_json, created_at)
-            VALUES (?, ?, ?, 'queued', ?, ?, ?)
-            """,
-            (job_id, job_def.module, job_def.name, priority_label, json.dumps(job_payload), now),
-        )
+        try:
+            await self.db.execute(
+                """
+                INSERT INTO jobs (id, module, name, status, priority, payload_json, created_at)
+                VALUES (?, ?, ?, 'queued', ?, ?, ?)
+                """,
+                (job_id, job_def.module, job_def.name, priority_label, json.dumps(job_payload), now),
+            )
+        except BaseException:
+            self._running_jobs.discard(job_def.full_name)
+            raise
 
         task = asyncio.create_task(
             self._execute_job(job_id, job_def, job_payload),
@@ -134,20 +216,20 @@ class Scheduler:
         job_def: JobDef,
         payload: dict[str, Any],
     ) -> None:
-        started_at = utc_now_iso()
-        await self.db.execute(
-            "UPDATE jobs SET status = 'running', started_at = ? WHERE id = ?",
-            (started_at, job_id),
-        )
-        ctx = JobContext(
-            job_id=job_id,
-            db=self.db,
-            llm=self.llm,
-            registry=self.registry,
-            settings=self.settings,
-            payload=payload,
-        )
         try:
+            started_at = utc_now_iso()
+            await self.db.execute(
+                "UPDATE jobs SET status = 'running', started_at = ? WHERE id = ?",
+                (started_at, job_id),
+            )
+            ctx = JobContext(
+                job_id=job_id,
+                db=self.db,
+                llm=self.llm,
+                registry=self.registry,
+                settings=self.settings,
+                payload=payload,
+            )
             result = await job_def.handler(ctx)
             finished_at = utc_now_iso()
             await self.db.execute(
@@ -190,20 +272,16 @@ class Scheduler:
                 status="error",
                 detail={"job": job_def.full_name, "error": str(exc)},
             )
+        finally:
+            self._running_jobs.discard(job_def.full_name)
+
+    async def get_job_run(self, job_id: str) -> dict[str, Any] | None:
+        row = await self.db.fetchone("SELECT * FROM jobs WHERE id = ?", (job_id,))
+        return _deserialize_job_row(row) if row is not None else None
 
     async def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
         rows = await self.db.fetchall(
             "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
             (limit,),
         )
-        out: list[dict[str, Any]] = []
-        for row in rows:
-            item = dict(row)
-            for col, key in (("payload_json", "payload"), ("result_json", "result")):
-                raw = item.pop(col, None)
-                try:
-                    item[key] = json.loads(raw) if raw else None
-                except json.JSONDecodeError:
-                    item[key] = raw
-            out.append(item)
-        return out
+        return [_deserialize_job_row(row) for row in rows]

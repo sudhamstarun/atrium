@@ -8,6 +8,7 @@ Coordinates:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -21,7 +22,8 @@ from pathlib import Path
 from typing import Any
 
 from atrium.config import Settings
-from atrium.core.security import load_secret
+from atrium.core.secrets import build_secret_store
+from atrium.core.security import load_api_token, load_secret
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
@@ -147,6 +149,23 @@ def _wait_for_port_closed(port: int, timeout_seconds: float = 5.0) -> bool:
     return not _port_listener_pids(port)
 
 
+def _is_token_configured(cfg: Settings) -> bool:
+    if cfg.api_token and cfg.api_token.strip():
+        return True
+    try:
+        store = build_secret_store(cfg)
+        return bool(asyncio.run(load_api_token(store, cfg)))
+    except Exception:
+        return bool(
+            load_secret(
+                cfg.keyring_username,
+                service=cfg.keyring_service,
+                env_fallback=cfg.api_token,
+                keyring_enabled=cfg.keyring_enabled,
+            )
+        )
+
+
 def get_status(settings: Settings | None = None) -> dict[str, Any]:
     cfg = settings or Settings()
     health_url = f"http://{cfg.host}:{cfg.port}/health"
@@ -162,14 +181,7 @@ def get_status(settings: Settings | None = None) -> dict[str, Any]:
         else []
     )
 
-    token_configured = bool(
-        load_secret(
-            cfg.keyring_username,
-            service=cfg.keyring_service,
-            env_fallback=cfg.api_token,
-            keyring_enabled=cfg.keyring_enabled,
-        )
-    )
+    token_configured = _is_token_configured(cfg)
 
     return {
         "atrium_url": f"http://{cfg.host}:{cfg.port}",
@@ -230,15 +242,10 @@ def stack_up(
     """Start Ollama (`llm-ctl on`), Atrium (detached on 127.0.0.1), and Tailscale Serve."""
     cfg = settings or Settings()
 
-    if not load_secret(
-        cfg.keyring_username,
-        service=cfg.keyring_service,
-        env_fallback=cfg.api_token,
-        keyring_enabled=cfg.keyring_enabled,
-    ):
+    if not _is_token_configured(cfg):
         print(
-            "Warning: No Bearer token found in Keychain or ATRIUM_API_TOKEN. "
-            "Run `atrium token` (or `make token`) before chatting.",
+            "Warning: No Bearer token found in 1Password or ATRIUM_API_TOKEN. "
+            "Run `atrium token` before connecting clients.",
             file=sys.stderr,
         )
 

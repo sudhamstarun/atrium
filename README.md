@@ -1,93 +1,120 @@
-# Atrium — Phase 1 (Shared Baseline)
+# Atrium
 
-Private, local-first personal AI home hub running on macOS as a single lightweight FastAPI process backed by local Ollama (`llm-ctl`, native MLX runner) and embedded SQLite.
+Private, local-first personal AI backend running on macOS (Python 3.13 via `uv`, FastAPI, SQLite WAL, Ollama MLX).
 
-## Architecture
-- **Inference:** Async client over `http://127.0.0.1:11434/v1/chat/completions` (streaming + tool calling) and native `/api/ps`, `/api/tags`, serialized by an in-process `HIGH`/`LOW` `asyncio.PriorityQueue` to respect `OLLAMA_NUM_PARALLEL=1`.
-- **Security:** Strictly bound to `127.0.0.1:8000`. Bearer token auth gates all `/v1/*` routes and detailed `/health` diagnostics. Tokens live in macOS Keychain (`keyring`, service `atrium`) with `ATRIUM_API_TOKEN` / `.env` fallback for dev/tests.
-- **Registry:** `AtriumModule` contract (`atrium/core/registry.py`) registers optional routers (`/v1/<module>`), OpenAI JSON-schema tools (default `read_only=True`), and background jobs. Reference module: `atrium/modules/system.py`.
-- **Storage:** Embedded SQLite at `data/atrium.db` (WAL mode, versioned SQL migrations in `atrium/core/migrations/`).
-- **Scheduler:** Embedded async runner dispatching background jobs into the `LOW`-priority GPU lane and recording runs in SQLite `jobs`.
+## Phase 2 Architecture
+
+- **1Password-backed secrets (`op` CLI):** Dedicated least-privilege **`Atrium`** vault with optional `OP_SERVICE_ACCOUNT_TOKEN` for unattended 24/7 operation. SQLite stores only `op://Atrium/...` references.
+- **Dual Front Doors (MCP + REST):** One `ModuleRegistry` exposed over `/v1/*` REST and `/mcp` Streamable HTTP (plus `atrium mcp` stdio bridge), all protected by Bearer authentication.
+- **Tool Execution, Audit & Approval Firewall:** `read_only=True` executes and writes to `audit_log`; `read_only=False` queues a `pending` approval instead of mutating live data.
+- **Job Engine + Fast-Model Lane:** `/v1/jobs` with single-flight overlap guard (`409 Conflict`) and `JobContext.complete_json()` pinned to `Priority.LOW`, `ATRIUM_FAST_MODEL="gemma4:e4b"`, `think=False`, `temperature=0.0`.
+- **Pillar #1 — Strictly Read-Only Mail Sync & Triage:**
+  - **Gmail:** stdlib `imaplib.IMAP4_SSL` (`SELECT(..., readonly=True)`), `UIDVALIDITY` + `last_uid` cursor.
+  - **Outlook.com & Outlook / Microsoft 365:** `msal` Device Code Flow + `SerializableTokenCache` persisted in 1Password, strictly `Mail.Read` scope, Graph Delta Queries.
+  - **Zero write/send capability:** No `smtplib`, no send/write scopes.
 
 ## Quick Start
 
 ```bash
-# 1. Install dependencies (creates .venv with Python 3.12+)
-make sync
-
-# 2. Generate and store a Bearer token in macOS Keychain
-make token
-
-# 3. Start the full stack (Ollama via llm-ctl + Atrium on 127.0.0.1:8000 + Tailscale Serve)
-atrium up       # or: make up
-
-# Check status or shut everything down cleanly
-atrium status   # or: make status
-atrium down     # or: make down
+uv sync
+uv run pytest -v
 ```
 
-Optional flags:
-- `atrium up --no-tailscale` — local-only mode (skip Tailscale Serve)
-- `atrium up --profile balanced` — pass a profile to `llm-ctl on`
-- `atrium down --keep-llm` — stop Atrium & Tailscale Serve while leaving Ollama loaded
-- `make dev` — foreground auto-reload server for local development
+### 1. 1Password Setup (Recommended)
 
-Open `http://127.0.0.1:8000` in a browser (redirects to `/ui`), enter your Bearer token, and test streaming chat + `system` tool calls.
+1. Install the 1Password CLI:
+   ```bash
+   brew install --cask 1password-cli
+   ```
+2. Create a dedicated vault named **`Atrium`** in 1Password.
+3. For unattended 24/7 operation (no Touch ID popups), create a **1Password Service Account** scoped *only* to the **`Atrium`** vault with **read + write** permissions (write is needed so rotating Outlook/M365 MSAL token caches persist automatically) and export `OP_SERVICE_ACCOUNT_TOKEN`.
+4. Generate and store Atrium's Bearer token:
+   ```bash
+   uv run atrium token
+   ```
+   Canonical vault paths:
+   - `op://Atrium/Atrium API/token`
+   - `op://Atrium/Microsoft Entra/client_id`
+   - `op://Atrium/Mail - <label>/password`
+   - `op://Atrium/Mail - <label>/msal_cache`
 
-## Running Tests
+### 2. Pull Fast Triage Model
 
 ```bash
-make test
+ollama pull gemma4:e4b
 ```
 
-## API Overview
+Override with `ATRIUM_FAST_MODEL` if desired (e.g. `qwen3.5:4b` or `gemma4:e2b`).
 
-| Endpoint | Auth | Description |
-| :--- | :---: | :--- |
-| `GET /health` | Optional | Minimal liveness unauthenticated; adds loaded models, queue depth, and Mac memory/disk when Bearer-authed. |
-| `GET /ui` | Public shell | Single-file mobile-friendly SSE smoke-test UI (token stored in `localStorage`). |
-| `POST /v1/chat` | Bearer | SSE streaming chat (`delta`, `tool_call`, `tool_result`, `done`, `error`) with multi-turn tool loop and SQLite persistence. |
-| `GET /v1/conversations` | Bearer | List saved conversations. |
-| `GET /v1/conversations/{id}` | Bearer | Fetch conversation and ordered turns. |
-| `DELETE /v1/conversations/{id}` | Bearer | Delete a conversation (cascades messages, writes audit log). |
-| `GET /v1/tools` | Bearer | List registered modules and tool schemas. |
-| `GET /v1/approvals` | Bearer | List approvals (optional `?status=pending|approved|rejected`). |
-| `POST /v1/approvals/{id}/approve` | Bearer | Approve a pending proposal and record audit log entry. |
-| `POST /v1/approvals/{id}/reject` | Bearer | Reject a pending proposal and record audit log entry. |
+### 3. Connect Mail Accounts (Strictly Read-Only)
 
-## Private Remote Access via Tailscale Serve
-
-Never bind Atrium or Ollama to `0.0.0.0`. Expose Atrium privately over your tailnet with automatic TLS:
-
+#### Gmail (App Password)
 ```bash
-tailscale serve --bg 8000
-tailscale serve status
+uv run atrium mail add-gmail --label gmail --email you@gmail.com
 ```
 
-Verify both Ollama and Atrium listen strictly on loopback:
+#### Outlook.com / Microsoft 365 (Microsoft Entra Public Client App)
+1. Register a free **Public Client App** in Microsoft Entra ID:
+   - Supported account types: **Accounts in any organizational directory and personal Microsoft accounts**.
+   - Authentication → **Allow public client flows: Yes** (enables Device Code Flow).
+   - API permissions → Microsoft Graph → Delegated → **`Mail.Read`** only.
+2. Save the Application (client) ID in 1Password at `op://Atrium/Microsoft Entra/client_id`.
+3. Authorize via Device Code Flow:
+   ```bash
+   uv run atrium mail add-outlook --label outlook --email you@outlook.com --tenant consumers
+   ```
+   *(For work/school M365, use `--tenant organizations` or your tenant ID. If the org requires IT admin consent for `Mail.Read`, Atrium surfaces the `AADSTS65001` error on that account only without disrupting other accounts.)*
 
+#### Sync & Manage
 ```bash
-lsof -nP -iTCP:11434 -sTCP:LISTEN
-lsof -nP -iTCP:8000 -sTCP:LISTEN
+uv run atrium mail list
+uv run atrium mail sync
+uv run atrium mail remove <label>
 ```
 
-On your Android phone (connected to Tailscale), open `https://<mac>.<tailnet>.ts.net/ui` and paste your Bearer token from `make token-show`.
+## Connecting AI Agents via MCP
 
-## Optional macOS LaunchAgent
-
-1. Copy `deploy/com.atrium.api.plist.template` to `~/Library/LaunchAgents/com.atrium.api.plist`.
-2. Replace `YOUR_USERNAME` and confirm the path to `uv` (`which uv`).
-3. Load it:
-
-```bash
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.atrium.api.plist
+### Local Stdio Bridge (`pi`, Claude Desktop, Cursor, Antigravity)
+```json
+{
+  "mcpServers": {
+    "atrium": {
+      "command": "uv",
+      "args": ["--directory", "/path/to/atrium", "run", "atrium", "mcp"]
+    }
+  }
+}
 ```
 
-Logs are written to `~/Library/Logs/atrium.out.log` and `~/Library/Logs/atrium.err.log`.
+### Remote Streamable HTTP (over Tailscale Serve)
+- Endpoint: `https://<your-tailscale-host>/mcp` (or `http://127.0.0.1:8000/mcp` locally)
+- Header: `Authorization: Bearer <token from op://Atrium/Atrium API/token>`
 
-## Roadmap (Not Yet Implemented)
-- **Phase 2:** Local Docs RAG (Obsidian + PDFs, LanceDB + SQLite FTS5, in-process CPU/CoreML embeddings)
-- **Phase 3A:** Personal Finance & Investments (DuckDB ledger, offline deterministic tools)
-- **Phase 3B:** Multi-Account Inbox Triage (scheduler, Shadow Mode, approval queue)
-- **Phase 3C:** Coding Bridge (`pi` / optional MCP)
-- **Phase 4:** Custom Android app (`atrium-android`)
+```json
+{
+  "mcpServers": {
+    "atrium": {
+      "url": "https://<your-tailscale-host>/mcp",
+      "headers": {
+        "Authorization": "Bearer ${ATRIUM_API_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+## REST Endpoints
+
+- `GET /health` (public minimal liveness; full diagnostics with Bearer token)
+- `POST /v1/chat`, `GET/DELETE /v1/conversations`
+- `GET /v1/tools`
+- `GET /v1/approvals`, `POST /v1/approvals/{id}/approve`, `POST /v1/approvals/{id}/reject`
+- `GET /v1/audit?module=&actor=&limit=100`
+- `GET /v1/jobs`, `GET /v1/jobs/runs`, `GET /v1/jobs/runs/{job_id}`, `POST /v1/jobs/{full_name}/run`
+- `GET /v1/mail/summary`, `GET /v1/mail/items`, `GET /v1/mail/items/{id}`, `POST /v1/mail/items/{id}/dismiss`, `POST /v1/mail/items/{id}/restore`, `GET /v1/mail/accounts`, `POST /v1/mail/sync`
+
+## MCP Resources
+
+- `atrium://system/status`
+- `atrium://jobs/recent`
+- `atrium://mail/digest`

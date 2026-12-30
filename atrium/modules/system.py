@@ -7,7 +7,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from atrium.core.llm import LLMClient
-from atrium.core.registry import AtriumModule, ToolDef
+from atrium.core.registry import AtriumModule, ResourceDef, ToolDef
 from atrium.core.system_info import get_host_summary
 
 
@@ -55,6 +55,16 @@ class SystemModule(AtriumModule):
                 handler=self._get_current_time,
                 read_only=True,
             ),
+        ]
+
+    def resources(self) -> list[ResourceDef]:
+        return [
+            ResourceDef(
+                uri="atrium://system/status",
+                name="System Status",
+                description="Current Atrium uptime, host memory/disk summary, Ollama status, and GPU queue depth.",
+                handler=lambda: self._get_server_status({}),
+            )
         ]
 
     async def _get_server_status(self, _args: dict[str, Any]) -> dict[str, Any]:

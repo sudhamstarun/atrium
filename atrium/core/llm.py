@@ -246,6 +246,8 @@ class LLMClient:
         tools: list[dict[str, Any]] | None = None,
         priority: Priority = Priority.HIGH,
         temperature: float | None = None,
+        response_format: dict[str, Any] | None = None,
+        think: bool | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream a single `/v1/chat/completions` turn inside the priority GPU slot.
 
@@ -264,6 +266,10 @@ class LLMClient:
             payload["tool_choice"] = "auto"
         if temperature is not None:
             payload["temperature"] = temperature
+        if response_format is not None:
+            payload["response_format"] = response_format
+        if think is not None:
+            payload["think"] = think
 
         async with self.acquire_slot(priority):
             content_parts: list[str] = []
@@ -369,6 +375,8 @@ class LLMClient:
         tools: list[dict[str, Any]] | None = None,
         priority: Priority = Priority.LOW,
         temperature: float | None = None,
+        response_format: dict[str, Any] | None = None,
+        think: bool | None = None,
     ) -> StreamResult:
         """Convenience non-streaming wrapper (used primarily by background jobs)."""
         final = StreamResult()
@@ -378,6 +386,8 @@ class LLMClient:
             tools=tools,
             priority=priority,
             temperature=temperature,
+            response_format=response_format,
+            think=think,
         ):
             if event["type"] == "result":
                 final = event["result"]

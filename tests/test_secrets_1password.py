@@ -1,0 +1,142 @@
+"""Hermetic tests for 1Password (`op` CLI) and Env secret stores."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from unittest.mock import patch
+
+import pytest
+
+from atrium.core.secrets import (
+    EnvSecretStore,
+    OnePasswordSecretStore,
+    SecretStoreError,
+    op_ref_to_env_key,
+    parse_op_ref,
+)
+
+
+class _FakeProc:
+    def __init__(self, returncode: int, stdout: str = "", stderr: str = "") -> None:
+        self.returncode = returncode
+        self._stdout = stdout.encode("utf-8")
+        self._stderr = stderr.encode("utf-8")
+        self.received_stdin: bytes | None = None
+
+    async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:  # noqa: A002
+        self.received_stdin = input
+        return self._stdout, self._stderr
+
+
+async def test_op_read_and_ttl_cache() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args: str, **_kwargs):
+        calls.append(args)
+        return _FakeProc(0, stdout="super-secret-value\n")
+
+    store = OnePasswordSecretStore(vault="Atrium", cache_ttl_seconds=60.0)
+    with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
+        val1 = await store.get("op://Atrium/Atrium API/token")
+        val2 = await store.get("op://Atrium/Atrium API/token")
+
+    assert val1 == "super-secret-value"
+    assert val2 == "super-secret-value"
+    # Second call served from TTL cache.
+    assert len(calls) == 1
+    assert calls[0] == ("op", "read", "op://Atrium/Atrium API/token")
+
+    store.invalidate("op://Atrium/Atrium API/token")
+    with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
+        val3 = await store.get("op://Atrium/Atrium API/token")
+    assert val3 == "super-secret-value"
+    assert len(calls) == 2
+
+
+async def test_op_read_not_found_returns_none_and_other_errors_raise() -> None:
+    store = OnePasswordSecretStore(vault="Atrium")
+
+    async def fake_not_found(*_args: str, **_kwargs):
+        return _FakeProc(1, stderr='[ERROR] "Missing" isn\'t an item in the "Atrium" vault.')
+
+    with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_not_found):
+        assert await store.get("op://Atrium/Missing/token") is None
+
+    async def fake_locked(*_args: str, **_kwargs):
+        return _FakeProc(1, stderr="[ERROR] You are not currently signed in.")
+
+    with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_locked):
+        with pytest.raises(SecretStoreError, match="not currently signed in"):
+            await store.get("op://Atrium/Atrium API/token")
+
+    with patch.object(asyncio, "create_subprocess_exec", side_effect=FileNotFoundError("op")):
+        with pytest.raises(SecretStoreError, match="not found"):
+            await store.get("op://Atrium/Atrium API/token")
+
+
+async def test_op_put_creates_via_stdin_when_missing() -> None:
+    calls: list[tuple[tuple[str, ...], bytes | None]] = []
+
+    async def fake_exec(*args: str, **_kwargs):
+        if args[1:3] == ("item", "get"):
+            proc = _FakeProc(1, stderr='[ERROR] "Mail - gmail" isn\'t an item')
+            calls.append((args, None))
+            return proc
+        proc = _FakeProc(0, stdout="{}")
+
+        orig_communicate = proc.communicate
+
+        async def wrapped(input: bytes | None = None):  # noqa: A002
+            calls.append((args, input))
+            return await orig_communicate(input=input)
+
+        proc.communicate = wrapped  # type: ignore[method-assign]
+        return proc
+
+    store = OnePasswordSecretStore(vault="Atrium")
+    with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
+        ref = await store.put("Mail - gmail", "password", "abcd-efgh-ijkl", category="Password")
+
+    assert ref == "op://Atrium/Mail - gmail/password"
+    assert calls[0][0] == ("op", "item", "get", "Mail - gmail", "--vault", "Atrium", "--format", "json")
+    create_args, create_stdin = calls[1]
+    assert create_args == ("op", "item", "create", "--vault", "Atrium", "--category", "Password")
+    # Secret must travel over stdin JSON, never on CLI argv.
+    assert "abcd-efgh-ijkl" not in " ".join(create_args)
+    assert create_stdin is not None
+    template = json.loads(create_stdin.decode("utf-8"))
+    assert template["title"] == "Mail - gmail"
+    assert template["fields"][0]["value"] == "abcd-efgh-ijkl"
+
+
+async def test_op_put_edits_existing_item_and_updates_cache() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args: str, **_kwargs):
+        calls.append(args)
+        return _FakeProc(0, stdout="{}")
+
+    store = OnePasswordSecretStore(vault="Atrium", cache_ttl_seconds=60.0)
+    with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
+        ref = await store.put("Atrium API", "token", "new_tok_123")
+        cached = await store.get(ref)
+
+    assert ref == "op://Atrium/Atrium API/token"
+    assert cached == "new_tok_123"
+    assert calls == [
+        ("op", "item", "get", "Atrium API", "--vault", "Atrium", "--format", "json"),
+        ("op", "item", "edit", "Atrium API", "--vault", "Atrium", "token=new_tok_123"),
+    ]
+
+
+async def test_env_secret_store_and_ref_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert parse_op_ref("op://Atrium/Mail - work/msal_cache") == ("Atrium", "Mail - work", "msal_cache")
+    assert op_ref_to_env_key("op://Atrium/Atrium API/token") == "ATRIUM_SECRET_ATRIUM_API_TOKEN"
+
+    monkeypatch.setenv("ATRIUM_SECRET_MAIL_GMAIL_PASSWORD", "env-app-pw")
+    store = EnvSecretStore(vault="Atrium")
+    assert await store.get("op://Atrium/Mail - gmail/password") == "env-app-pw"
+    ref = await store.put("Mail - outlook", "msal_cache", '{"token": 1}')
+    assert ref == "op://Atrium/Mail - outlook/msal_cache"
+    assert await store.get(ref) == '{"token": 1}'

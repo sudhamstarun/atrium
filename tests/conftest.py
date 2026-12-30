@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -49,11 +50,16 @@ def parse_sse_events(body_text: str) -> list[tuple[str, dict[str, Any]]]:
 def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
     defaults: dict[str, Any] = {
         "db_path": tmp_path / "atrium_test.db",
+        "secrets_backend": "env",
         "api_token": TEST_TOKEN,
         "keyring_enabled": False,
         "ollama_url": "http://127.0.0.1:11434",
         "model": "qwen4:latest",
+        "fast_model": "gemma4:e4b",
+        "fast_model_think": False,
         "scheduler_enabled": False,
+        "mcp_enabled": True,
+        "mail_enabled": True,
     }
     defaults.update(overrides)
     return Settings(**defaults)
@@ -103,12 +109,41 @@ async def make_client(tmp_path: Path):
         settings: Settings | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         extra_modules: list[Any] | None = None,
+        secret_store: Any | None = None,
+        mail_provider_factory: Any | None = None,
     ) -> tuple[httpx.AsyncClient, Any]:
         cfg = settings or make_settings(tmp_path)
         mock_transport = transport or make_ollama_transport()
-        app = create_app(cfg, extra_modules=extra_modules, llm_transport=mock_transport)
-        lifespan_ctx = app.router.lifespan_context(app)
-        await lifespan_ctx.__aenter__()
+        app = create_app(
+            cfg,
+            extra_modules=extra_modules,
+            llm_transport=mock_transport,
+            secret_store=secret_store,
+            mail_provider_factory=mail_provider_factory,
+        )
+        # Run lifespan enter & exit inside one dedicated task so anyio TaskGroup
+        # cancel scopes (used by MCP StreamableHTTPSessionManager) unwind cleanly.
+        ready = asyncio.Event()
+        stop = asyncio.Event()
+        startup_error: list[BaseException] = []
+
+        async def _run_lifespan() -> None:
+            try:
+                async with app.router.lifespan_context(app):
+                    ready.set()
+                    await stop.wait()
+            except BaseException as exc:
+                if not ready.is_set():
+                    startup_error.append(exc)
+                    ready.set()
+                else:
+                    raise
+
+        lifespan_task = asyncio.create_task(_run_lifespan())
+        await ready.wait()
+        if startup_error:
+            raise startup_error[0]
+
         client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://testserver",
@@ -116,7 +151,8 @@ async def make_client(tmp_path: Path):
 
         async def _cleanup() -> None:
             await client.aclose()
-            await lifespan_ctx.__aexit__(None, None, None)
+            stop.set()
+            await lifespan_task
 
         cleanups.append(_cleanup)
         return client, app
