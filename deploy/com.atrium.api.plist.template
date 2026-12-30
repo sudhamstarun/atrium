@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.atrium.api</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <!-- Replace with output of `which uv` (e.g. /opt/homebrew/bin/uv) -->
+        <string>/opt/homebrew/bin/uv</string>
+        <string>run</string>
+        <string>atrium</string>
+        <string>serve</string>
+        <string>--host</string>
+        <string>127.0.0.1</string>
+        <string>--port</string>
+        <string>8000</string>
+    </array>
+
+    <!-- Replace with absolute path to your atrium checkout -->
+    <key>WorkingDirectory</key>
+    <string>/Users/YOUR_USERNAME/Developer/atrium</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>ATRIUM_HOST</key>
+        <string>127.0.0.1</string>
+        <key>ATRIUM_PORT</key>
+        <string>8000</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/YOUR_USERNAME/Library/Logs/atrium.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/path/to/Logs/atrium.err.log</string>
+</dict>
+</plist>

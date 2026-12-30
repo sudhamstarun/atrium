@@ -1,0 +1,79 @@
+"""Approval gate endpoints for side-effecting proposals."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel
+
+from atrium.core.approvals import (
+    ApprovalConflictError,
+    ApprovalStatus,
+    decide_approval,
+    list_approvals,
+)
+
+router = APIRouter(prefix="/v1/approvals", tags=["approvals"])
+
+
+class ApprovalDecisionRequest(BaseModel):
+    note: str | None = None
+    decided_by: str = "api"
+
+
+@router.get("")
+async def get_approvals(
+    request: Request,
+    status: ApprovalStatus | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    db = request.app.state.db
+    items = await list_approvals(db, status=status, limit=limit)
+    return {"approvals": items}
+
+
+@router.post("/{approval_id}/approve")
+async def approve_item(
+    request: Request,
+    approval_id: str,
+    body: ApprovalDecisionRequest | None = None,
+) -> dict[str, Any]:
+    db = request.app.state.db
+    req = body or ApprovalDecisionRequest()
+    try:
+        updated = await decide_approval(
+            db,
+            approval_id,
+            decision="approved",
+            decided_by=req.decided_by,
+            note=req.note,
+        )
+    except ApprovalConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Approval {approval_id!r} not found.")
+    return {"approval": updated}
+
+
+@router.post("/{approval_id}/reject")
+async def reject_item(
+    request: Request,
+    approval_id: str,
+    body: ApprovalDecisionRequest | None = None,
+) -> dict[str, Any]:
+    db = request.app.state.db
+    req = body or ApprovalDecisionRequest()
+    try:
+        updated = await decide_approval(
+            db,
+            approval_id,
+            decision="rejected",
+            decided_by=req.decided_by,
+            note=req.note,
+        )
+    except ApprovalConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Approval {approval_id!r} not found.")
+    return {"approval": updated}

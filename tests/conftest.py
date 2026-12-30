@@ -1,0 +1,127 @@
+"""Shared pytest fixtures and mocked Ollama SSE helpers."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from atrium.config import Settings
+from atrium.main import create_app
+
+TEST_TOKEN = "atr_test_secret_token_12345"
+AUTH_HEADERS = {"Authorization": f"Bearer {TEST_TOKEN}"}
+
+
+def make_sse_bytes(chunks: list[dict[str, Any]], include_done: bool = True) -> bytes:
+    """Encode OpenAI-compatible chat completion chunks as SSE bytes."""
+    lines: list[str] = []
+    for chunk in chunks:
+        lines.append(f"data: {json.dumps(chunk)}\n\n")
+    if include_done:
+        lines.append("data: [DONE]\n\n")
+    return "".join(lines).encode("utf-8")
+
+
+def parse_sse_events(body_text: str) -> list[tuple[str, dict[str, Any]]]:
+    """Parse an SSE response body into a list of (event_name, json_data) tuples."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    normalized = body_text.replace("\r\n", "\n")
+    for frame in normalized.split("\n\n"):
+        if not frame.strip():
+            continue
+        event_name = "message"
+        data_lines: list[str] = []
+        for line in frame.split("\n"):
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+        if data_lines:
+            events.append((event_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
+    defaults: dict[str, Any] = {
+        "db_path": tmp_path / "atrium_test.db",
+        "api_token": TEST_TOKEN,
+        "keyring_enabled": False,
+        "ollama_url": "http://127.0.0.1:11434",
+        "model": "qwen4:latest",
+        "scheduler_enabled": False,
+    }
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+def make_ollama_transport(
+    *,
+    reachable: bool = True,
+    loaded_models: list[dict[str, Any]] | None = None,
+    available_models: list[dict[str, Any]] | None = None,
+    chat_handler: Callable[[httpx.Request], httpx.Response] | None = None,
+) -> httpx.MockTransport:
+    """Create an httpx.MockTransport emulating local Ollama endpoints."""
+    ps_models = (
+        loaded_models
+        if loaded_models is not None
+        else [{"name": "qwen4:latest", "size_vram": 25_000_000_000, "size": 25_000_000_000}]
+    )
+    tag_models = (
+        available_models
+        if available_models is not None
+        else [{"name": "qwen4:latest"}]
+    )
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if not reachable:
+            raise httpx.ConnectError("Connection refused", request=request)
+        path = request.url.path
+        if path == "/api/ps":
+            return httpx.Response(200, json={"models": ps_models})
+        if path == "/api/tags":
+            return httpx.Response(200, json={"models": tag_models})
+        if path == "/v1/chat/completions" and chat_handler is not None:
+            return chat_handler(request)
+        return httpx.Response(404, json={"error": f"Unhandled mock path: {path}"})
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.fixture
+async def make_client(tmp_path: Path):
+    """Factory fixture yielding (async_client, app) with full FastAPI lifespan active."""
+    cleanups: list[Callable[[], Any]] = []
+
+    async def _create(
+        *,
+        settings: Settings | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        extra_modules: list[Any] | None = None,
+    ) -> tuple[httpx.AsyncClient, Any]:
+        cfg = settings or make_settings(tmp_path)
+        mock_transport = transport or make_ollama_transport()
+        app = create_app(cfg, extra_modules=extra_modules, llm_transport=mock_transport)
+        lifespan_ctx = app.router.lifespan_context(app)
+        await lifespan_ctx.__aenter__()
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        )
+
+        async def _cleanup() -> None:
+            await client.aclose()
+            await lifespan_ctx.__aexit__(None, None, None)
+
+        cleanups.append(_cleanup)
+        return client, app
+
+    yield _create
+
+    for cleanup in reversed(cleanups):
+        await cleanup()
