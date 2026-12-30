@@ -108,6 +108,7 @@ async def test_op_put_creates_via_stdin_when_missing() -> None:
     template = json.loads(create_stdin.decode("utf-8"))
     assert template["title"] == "Mail - gmail"
     assert template["category"] == "PASSWORD"
+    assert template["fields"][0]["purpose"] == "PASSWORD"
     assert template["fields"][0]["value"] == "abcd-efgh-ijkl"
 
 

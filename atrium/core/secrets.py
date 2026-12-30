@@ -228,17 +228,19 @@ class OnePasswordSecretStore:
         elif self._is_not_found_error(err_get):
             # Pipe item JSON template via stdin (`-` required by op CLI v2) so secrets
             # are never passed on CLI argv.
+            category_key = category.upper().replace(" ", "_")
+            field_doc: dict[str, str] = {
+                "id": field,
+                "label": field,
+                "type": "CONCEALED",
+                "value": value,
+            }
+            if category_key == "PASSWORD" and field == "password":
+                field_doc["purpose"] = "PASSWORD"
             template = {
                 "title": item_title,
-                "category": category.upper().replace(" ", "_"),
-                "fields": [
-                    {
-                        "id": field,
-                        "label": field,
-                        "type": "CONCEALED",
-                        "value": value,
-                    }
-                ],
+                "category": category_key,
+                "fields": [field_doc],
             }
             rc, _, stderr = await self._run_op(
                 ["item", "create", "-", "--vault", self.vault],
