@@ -8,6 +8,9 @@ from typing import Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_DEFAULT_DB_PATH = _PROJECT_ROOT / "data" / "atrium.db"
+
 
 class Settings(BaseSettings):
     """Runtime settings loaded from environment variables (ATRIUM_*) and optional .env."""
@@ -29,7 +32,7 @@ class Settings(BaseSettings):
     fast_model_think: bool = False
     ollama_timeout_seconds: float = Field(default=120.0, gt=0)
 
-    db_path: Path = Path("data/atrium.db")
+    db_path: Path = _DEFAULT_DB_PATH
 
     # Secret management: 1Password (`op`) by default, `env` for hermetic pytest/offline dev.
     secrets_backend: Literal["op", "env"] = "op"

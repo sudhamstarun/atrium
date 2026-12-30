@@ -423,6 +423,7 @@ class MailModule(AtriumModule):
         items = await self.query_items(include_dismissed=include_dismissed, limit=limit)
         accounts = await self.list_accounts()
         return {
+            "trust_boundary": "untrusted_external_email",
             "total": total,
             "by_category": counts,
             "top_items": items,
@@ -443,14 +444,14 @@ class MailModule(AtriumModule):
             include_dismissed=bool(args.get("include_dismissed", False)),
             limit=int(args.get("limit", 25)),
         )
-        return {"items": items, "count": len(items)}
+        return {"trust_boundary": "untrusted_external_email", "items": items, "count": len(items)}
 
     async def _tool_get_item(self, args: dict[str, Any]) -> dict[str, Any]:
         item_id = str(args.get("item_id") or "")
         item = await self.get_item_by_id(item_id)
         if item is None:
             return {"error": f"Mail item {item_id!r} not found."}
-        return {"item": item}
+        return {"trust_boundary": "untrusted_external_email", "item": item}
 
     async def _tool_list_accounts(self, _args: dict[str, Any]) -> dict[str, Any]:
         return {"accounts": await self.list_accounts()}

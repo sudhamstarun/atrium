@@ -185,9 +185,12 @@ class MsGraphMailProvider:
             "Accept": "application/json",
         }
 
+        resume_next_link = cursor.get("next_link")
         delta_link = cursor.get("delta_link")
-        if delta_link:
-            next_url: str | None = str(delta_link)
+        if resume_next_link:
+            next_url: str | None = str(resume_next_link)
+        elif delta_link:
+            next_url = str(delta_link)
         else:
             since_iso = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
@@ -198,6 +201,8 @@ class MsGraphMailProvider:
 
         messages: list[RawMessage] = []
         new_delta_link: str | None = delta_link
+        new_next_link: str | None = None
+        exhausted_page = False
 
         async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
             while next_url and len(messages) < max_messages:
@@ -221,7 +226,8 @@ class MsGraphMailProvider:
                     )
 
                 data = resp.json()
-                for item in data.get("value") or []:
+                items = data.get("value") or []
+                for idx, item in enumerate(items):
                     if "@removed" in item:
                         continue
                     msg_id = str(item.get("id") or "")
@@ -248,16 +254,26 @@ class MsGraphMailProvider:
                         )
                     )
                     if len(messages) >= max_messages:
+                        exhausted_page = idx < len(items) - 1
                         break
 
                 if data.get("@odata.nextLink"):
                     next_url = str(data["@odata.nextLink"])
+                    if len(messages) >= max_messages:
+                        new_next_link = next_url
                 else:
                     next_url = None
-                    if data.get("@odata.deltaLink"):
+                    if data.get("@odata.deltaLink") and not exhausted_page:
                         new_delta_link = str(data["@odata.deltaLink"])
+                        new_next_link = None
+                    elif exhausted_page:
+                        # We hit max_messages mid-page; keep previous cursor so the next run
+                        # doesn't skip remaining items (already-saved IDs are deduplicated).
+                        new_next_link = resume_next_link
 
         new_cursor: dict[str, Any] = {}
         if new_delta_link:
             new_cursor["delta_link"] = new_delta_link
+        if new_next_link:
+            new_cursor["next_link"] = new_next_link
         return FetchResult(messages=messages, cursor=new_cursor)
