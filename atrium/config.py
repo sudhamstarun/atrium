@@ -31,13 +31,13 @@ class Settings(BaseSettings):
 
     db_path: Path = Path("data/atrium.db")
 
-    # Secret management: macOS Keychain (`keyring`) by default; `op` (1Password) and `env` supported.
-    secrets_backend: Literal["keyring", "op", "env"] = "keyring"
+    # Secret management: 1Password (`op`) by default, `env` for hermetic pytest/offline dev.
+    secrets_backend: Literal["op", "env"] = "op"
     op_vault: str = "Atrium"
     op_api_token_ref: str = "op://Atrium/Atrium API/token"
     op_ms_client_id_ref: str = "op://Atrium/Microsoft Entra/client_id"
 
-    # macOS Keychain (keyring) settings.
+    # Legacy Phase 1 keyring fallback settings (retained for backwards compatibility).
     keyring_service: str = "atrium"
     keyring_username: str = "api_token"
     keyring_enabled: bool = True

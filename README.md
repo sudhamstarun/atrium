@@ -20,18 +20,23 @@ uv sync
 uv run pytest -v
 ```
 
-### 1. Secrets (macOS Keychain by Default)
+### 1. 1Password Setup (Recommended)
 
-Atrium stores secrets directly in **macOS Keychain** via `keyring` (`ATRIUM_SECRETS_BACKEND=keyring`) — no bootstrap tokens, no Touch ID popups, and zero plaintext on disk.
-
-```bash
-# Generate & store (or reuse Phase 1) Bearer token in macOS Keychain
-uv run atrium token
-```
-
-Optional backends:
-- `ATRIUM_SECRETS_BACKEND=op` to use a 1Password `Atrium` vault (`op` CLI + optional `OP_SERVICE_ACCOUNT_TOKEN`).
-- `ATRIUM_SECRETS_BACKEND=env` for hermetic `pytest` runs.
+1. Install the 1Password CLI:
+   ```bash
+   brew install --cask 1password-cli
+   ```
+2. Create a dedicated vault named **`Atrium`** in 1Password.
+3. For unattended 24/7 operation (no Touch ID popups), create a **1Password Service Account** scoped *only* to the **`Atrium`** vault with **read + write** permissions (write is needed so rotating Outlook/M365 MSAL token caches persist automatically) and export `OP_SERVICE_ACCOUNT_TOKEN`.
+4. Generate and store Atrium's Bearer token:
+   ```bash
+   uv run atrium token
+   ```
+   Canonical vault paths:
+   - `op://Atrium/Atrium API/token`
+   - `op://Atrium/Microsoft Entra/client_id`
+   - `op://Atrium/Mail - <label>/password`
+   - `op://Atrium/Mail - <label>/msal_cache`
 
 ### 2. Pull Fast Triage Model
 
@@ -53,9 +58,10 @@ uv run atrium mail add-gmail --label gmail --email you@gmail.com
    - Supported account types: **Accounts in any organizational directory and personal Microsoft accounts**.
    - Authentication → **Allow public client flows: Yes** (enables Device Code Flow).
    - API permissions → Microsoft Graph → Delegated → **`Mail.Read`** only.
-2. Authorize via Device Code Flow (passing `--client-id` once saves it in Keychain automatically):
+2. Save the Application (client) ID in 1Password at `op://Atrium/Microsoft Entra/client_id`.
+3. Authorize via Device Code Flow:
    ```bash
-   uv run atrium mail add-outlook --label outlook --email you@outlook.com --tenant consumers --client-id <entra-client-id>
+   uv run atrium mail add-outlook --label outlook --email you@outlook.com --tenant consumers
    ```
    *(For work/school M365, use `--tenant organizations` or your tenant ID. If the org requires IT admin consent for `Mail.Read`, Atrium surfaces the `AADSTS65001` error on that account only without disrupting other accounts.)*
 

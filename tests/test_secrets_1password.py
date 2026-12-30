@@ -10,13 +10,10 @@ import pytest
 
 from atrium.core.secrets import (
     EnvSecretStore,
-    KeyringSecretStore,
     OnePasswordSecretStore,
     SecretStoreError,
-    format_secret_ref,
     op_ref_to_env_key,
     parse_op_ref,
-    ref_to_keyring_account,
 )
 
 
@@ -163,26 +160,3 @@ async def test_env_secret_store_and_ref_helpers(monkeypatch: pytest.MonkeyPatch)
     ref = await store.put("Mail - outlook", "msal_cache", '{"token": 1}')
     assert ref == "op://Atrium/Mail - outlook/msal_cache"
     assert await store.get(ref) == '{"token": 1}'
-
-
-async def test_keyring_secret_store_round_trip_and_phase1_compat() -> None:
-    fake_kc: dict[tuple[str, str], str] = {("atrium", "api_token"): "phase1-tok"}
-
-    def fake_get(service: str, account: str) -> str | None:
-        return fake_kc.get((service, account))
-
-    def fake_set(service: str, account: str, value: str) -> None:
-        fake_kc[(service, account)] = value
-
-    assert ref_to_keyring_account("op://Atrium/Atrium API/token") == "api_token"
-    assert format_secret_ref("keyring", "atrium", "Mail - gmail", "password") == "keychain://atrium/mail_-_gmail:password"
-
-    store = KeyringSecretStore(service="atrium")
-    with (
-        patch("atrium.core.secrets.keyring.get_password", side_effect=fake_get),
-        patch("atrium.core.secrets.keyring.set_password", side_effect=fake_set),
-    ):
-        assert await store.get("op://Atrium/Atrium API/token") == "phase1-tok"
-        ref = await store.put("Mail - gmail", "password", "gmail-app-pw")
-        assert ref == "keychain://atrium/mail_-_gmail:password"
-        assert await store.get(ref) == "gmail-app-pw"
