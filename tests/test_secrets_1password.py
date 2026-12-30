@@ -160,3 +160,39 @@ async def test_env_secret_store_and_ref_helpers(monkeypatch: pytest.MonkeyPatch)
     ref = await store.put("Mail - outlook", "msal_cache", '{"token": 1}')
     assert ref == "op://Atrium/Mail - outlook/msal_cache"
     assert await store.get(ref) == '{"token": 1}'
+
+
+async def test_op_reads_service_account_token_file_when_env_unset(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token_file = tmp_path / "op-sa-token"
+    token_file.write_text("ops_from_file_123\n", encoding="utf-8")
+    token_file.chmod(0o600)
+
+    seen_envs: list[dict[str, str] | None] = []
+
+    async def fake_exec(*_args: str, **kwargs):
+        seen_envs.append(kwargs.get("env"))
+        return _FakeProc(0, stdout="secret-val\n")
+
+    monkeypatch.delenv("OP_SERVICE_ACCOUNT_TOKEN", raising=False)
+    store = OnePasswordSecretStore(vault="Atrium", service_account_token_file=token_file)
+    with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
+        assert await store.get("op://Atrium/Atrium API/token") == "secret-val"
+    assert seen_envs[0] is not None
+    assert seen_envs[0]["OP_SERVICE_ACCOUNT_TOKEN"] == "ops_from_file_123"
+
+    # Existing env var takes precedence over token file.
+    monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "ops_from_env_999")
+    store.invalidate()
+    with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
+        assert await store.get("op://Atrium/Atrium API/token") == "secret-val"
+    assert seen_envs[1] is None
+
+    # Missing token file gracefully passes env=None (desktop biometric fallback).
+    monkeypatch.delenv("OP_SERVICE_ACCOUNT_TOKEN", raising=False)
+    store_missing = OnePasswordSecretStore(vault="Atrium", service_account_token_file=tmp_path / "nope")
+    with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
+        assert await store_missing.get("op://Atrium/Atrium API/token") == "secret-val"
+    assert seen_envs[2] is None

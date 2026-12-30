@@ -7,12 +7,15 @@ import json
 import logging
 import os
 import re
+import stat
 import time
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
 _OP_REF_RE = re.compile(r"^op://([^/]+)/([^/]+)/(.+)$")
+DEFAULT_SA_TOKEN_FILE = Path.home() / ".config" / "atrium" / "op-sa-token"
 
 
 class SecretStoreError(RuntimeError):
@@ -77,11 +80,38 @@ class OnePasswordSecretStore:
         *,
         op_binary: str = "op",
         cache_ttl_seconds: float = 60.0,
+        service_account_token_file: Path | None = DEFAULT_SA_TOKEN_FILE,
     ) -> None:
         self.vault = vault
         self.op_binary = op_binary
         self.cache_ttl_seconds = cache_ttl_seconds
+        self.service_account_token_file = service_account_token_file
+        self._warned_token_file_perms = False
         self._cache: dict[str, tuple[float, str]] = {}
+
+    def _build_op_env(self) -> dict[str, str] | None:
+        if os.environ.get("OP_SERVICE_ACCOUNT_TOKEN"):
+            return None
+        token_file = self.service_account_token_file
+        if token_file is None or not token_file.is_file():
+            return None
+        try:
+            mode = stat.S_IMODE(token_file.stat().st_mode)
+            if (mode & 0o077) != 0 and not self._warned_token_file_perms:
+                logger.warning(
+                    "1Password Service Account token file %s has permissive mode %o; run `chmod 600 %s`.",
+                    token_file,
+                    mode,
+                    token_file,
+                )
+                self._warned_token_file_perms = True
+            token = token_file.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            logger.warning("Failed to read 1Password Service Account token file %s: %s", token_file, exc)
+            return None
+        if not token:
+            return None
+        return {**os.environ, "OP_SERVICE_ACCOUNT_TOKEN": token}
 
     def invalidate(self, ref: str | None = None) -> None:
         """Invalidate one cached reference or the entire cache."""
@@ -91,6 +121,7 @@ class OnePasswordSecretStore:
             self._cache.pop(ref, None)
 
     async def _run_op(self, args: list[str], *, stdin_bytes: bytes | None = None) -> tuple[int, str, str]:
+        op_env = self._build_op_env()
         try:
             proc = await asyncio.create_subprocess_exec(
                 self.op_binary,
@@ -98,6 +129,7 @@ class OnePasswordSecretStore:
                 stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=op_env,
             )
         except FileNotFoundError as exc:
             raise SecretStoreError(
