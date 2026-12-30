@@ -119,10 +119,12 @@ async def _mail_add_outlook(args: argparse.Namespace) -> int:
     if not client_id:
         print(
             f"Missing Microsoft Entra client_id at {settings.op_ms_client_id_ref!r}. "
-            "Store it in 1Password or pass --client-id.",
+            "Store it in 1Password or pass --client-id (which will save it automatically).",
             file=sys.stderr,
         )
         return 1
+    if args.client_id:
+        await store.put("Microsoft Entra", "client_id", args.client_id, category="API Credential")
 
     secret_ref, _result = await run_device_code_flow(
         client_id=client_id,

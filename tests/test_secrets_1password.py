@@ -36,7 +36,7 @@ async def test_op_read_and_ttl_cache() -> None:
         calls.append(args)
         return _FakeProc(0, stdout="super-secret-value\n")
 
-    store = OnePasswordSecretStore(vault="Atrium", cache_ttl_seconds=60.0)
+    store = OnePasswordSecretStore(vault="Atrium", cache_ttl_seconds=60.0, service_account_token_file=None)
     with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
         val1 = await store.get("op://Atrium/Atrium API/token")
         val2 = await store.get("op://Atrium/Atrium API/token")
@@ -55,7 +55,7 @@ async def test_op_read_and_ttl_cache() -> None:
 
 
 async def test_op_read_not_found_returns_none_and_other_errors_raise() -> None:
-    store = OnePasswordSecretStore(vault="Atrium")
+    store = OnePasswordSecretStore(vault="Atrium", service_account_token_file=None)
 
     async def fake_not_found(*_args: str, **_kwargs):
         return _FakeProc(1, stderr='[ERROR] "Missing" isn\'t an item in the "Atrium" vault.')
@@ -94,7 +94,7 @@ async def test_op_put_creates_via_stdin_when_missing() -> None:
         proc.communicate = wrapped  # type: ignore[method-assign]
         return proc
 
-    store = OnePasswordSecretStore(vault="Atrium")
+    store = OnePasswordSecretStore(vault="Atrium", service_account_token_file=None)
     with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
         ref = await store.put("Mail - gmail", "password", "abcd-efgh-ijkl", category="Password")
 
@@ -135,7 +135,7 @@ async def test_op_put_edits_existing_item_and_updates_cache() -> None:
         proc.communicate = wrapped  # type: ignore[method-assign]
         return proc
 
-    store = OnePasswordSecretStore(vault="Atrium", cache_ttl_seconds=60.0)
+    store = OnePasswordSecretStore(vault="Atrium", cache_ttl_seconds=60.0, service_account_token_file=None)
     with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
         ref = await store.put("Atrium API", "token", "new_tok_123")
         cached = await store.get(ref)

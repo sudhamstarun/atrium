@@ -93,9 +93,11 @@ class OnePasswordSecretStore:
         if os.environ.get("OP_SERVICE_ACCOUNT_TOKEN"):
             return None
         token_file = self.service_account_token_file
-        if token_file is None or not token_file.is_file():
+        if token_file is None:
             return None
         try:
+            if not token_file.is_file():
+                return None
             mode = stat.S_IMODE(token_file.stat().st_mode)
             if (mode & 0o077) != 0 and not self._warned_token_file_perms:
                 logger.warning(
