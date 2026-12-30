@@ -12,7 +12,12 @@ from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from atrium.core.approvals import record_audit
-from atrium.core.auth import current_principal, require_principal
+from atrium.core.auth import (
+    AuthForbiddenError,
+    current_principal,
+    require_principal,
+    require_scope,
+)
 from atrium.core.db import Database, new_id, utc_now_iso
 from atrium.core.llm import (
     OllamaRequestError,
@@ -129,6 +134,10 @@ async def _append_message(
 @router.post("")
 async def chat(request: Request, body: ChatRequest) -> EventSourceResponse:
     principal = require_principal()
+    try:
+        require_scope("chat", principal)
+    except AuthForbiddenError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     db: Database = request.app.state.db
     llm = request.app.state.llm
     registry: ModuleRegistry = request.app.state.registry

@@ -15,7 +15,7 @@ from starlette.routing import Route
 from atrium import __version__
 from atrium.api import approvals, audit, auth, chat, conversations, health, jobs, tools, ui
 from atrium.config import Settings
-from atrium.core.auth import sync_admin_user_from_settings
+from atrium.core.auth import require_principal, sync_admin_user_from_settings
 from atrium.core.db import Database
 from atrium.core.llm import LLMClient
 from atrium.core.registry import AtriumModule, ModuleRegistry, ResourceDef
@@ -157,9 +157,13 @@ def create_app(
 
 
 async def _jobs_recent_snapshot(scheduler: Scheduler) -> dict:
+    principal = require_principal()
     return {
         "registered": scheduler.list_registered_jobs(),
-        "runs": await scheduler.list_jobs(limit=20),
+        "runs": await scheduler.list_jobs(
+            limit=20,
+            user_id=None if principal.is_admin else principal.user_id,
+        ),
     }
 
 

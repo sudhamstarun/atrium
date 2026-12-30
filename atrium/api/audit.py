@@ -5,11 +5,19 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
-from atrium.core.auth import require_principal
+from atrium.core.auth import AuthForbiddenError, AuthPrincipal, require_principal, require_scope
 
 router = APIRouter(prefix="/v1/audit", tags=["audit"])
+
+
+def _req_audit_scope() -> AuthPrincipal:
+    principal = require_principal()
+    try:
+        return require_scope("audit", principal)
+    except AuthForbiddenError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 def _deserialize_audit(row: dict[str, Any]) -> dict[str, Any]:
@@ -33,7 +41,7 @@ async def list_audit(
     all_users: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> dict[str, Any]:
-    principal = require_principal()
+    principal = _req_audit_scope()
     db = request.app.state.db
     clauses: list[str] = []
     params: list[Any] = []

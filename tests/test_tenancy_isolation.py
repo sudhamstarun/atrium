@@ -193,3 +193,37 @@ async def test_full_rest_and_mcp_tenancy_isolation_between_alice_and_bob(make_cl
     )
     assert [i["id"] for i in res_bob["top_items"]] == ["mail-bob"]
     assert "Alice" not in json.dumps(res_bob)
+
+    # Fix #1: Member CANNOT trigger mail.triage for another user or all users via /v1/jobs/*/run
+    await db.execute(
+        "INSERT INTO jobs (id, user_id, module, name, status, priority, payload_json, created_at) "
+        "VALUES ('job-admin-secret', 'usr_admin', 'mail', 'triage', 'succeeded', 'low', '{}', ?)",
+        (now,),
+    )
+    trig = await client.post(
+        "/v1/jobs/mail.triage/run",
+        headers=bob_hdrs,
+        json={"payload": {"user_id": "usr_admin"}},
+    )
+    assert trig.status_code == 202
+    bob_job_id = trig.json()["job_id"]
+    bob_job = (await client.get(f"/v1/jobs/runs/{bob_job_id}", headers=bob_hdrs)).json()["run"]
+    assert bob_job["payload"]["user_id"] == "usr_bob"
+
+    # Empty payload also MUST be forced to bob's user_id (never None / all users)
+    jobs_row = await db.fetchone("SELECT payload_json FROM jobs WHERE id = ?", (bob_job_id,))
+    assert json.loads(jobs_row["payload_json"])["user_id"] == "usr_bob"
+
+    # Fix #1: atrium://jobs/recent MUST NOT leak admin's job runs to Bob's MCP agent
+    res_jobs_bob = json.loads(
+        (
+            await client.post(
+                "/mcp",
+                headers=bob_hdrs,
+                json={"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "atrium://jobs/recent"}},
+            )
+        ).json()["result"]["contents"][0]["text"]
+    )
+    bob_run_ids = {r["id"] for r in res_jobs_bob["runs"]}
+    assert "job-admin-secret" not in bob_run_ids
+    assert bob_job_id in bob_run_ids

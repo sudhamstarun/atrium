@@ -81,6 +81,17 @@ def _req_admin() -> AuthPrincipal:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
+def _req_account_mutation_principal() -> AuthPrincipal:
+    """Block PATs from mutating account security state (passkeys, tokens, sessions)."""
+    principal = _req_principal()
+    if principal.auth_method == "pat":
+        raise HTTPException(
+            status_code=403,
+            detail="Personal access tokens cannot manage passkeys, tokens, or sessions.",
+        )
+    return principal
+
+
 class LoginOptionsRequest(BaseModel):
     email: str | None = None
 
@@ -298,6 +309,10 @@ async def invite_register_verify(
     except Exception as exc:
         if not is_recovery:
             await db.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        await db.execute(
+            "UPDATE user_invites SET consumed_at = NULL WHERE id = ?",
+            (invite["id"],),
+        )
         raise HTTPException(status_code=400, detail=f"Passkey registration failed: {exc}") from exc
 
     user_row = await db.fetchone("SELECT * FROM users WHERE id = ?", (user_id,))
@@ -355,7 +370,7 @@ async def account_list_passkeys(request: Request) -> dict[str, Any]:
 
 @router.post("/v1/account/passkeys/options")
 async def account_add_passkey_options(request: Request) -> dict[str, Any]:
-    principal = _req_principal()
+    principal = _req_account_mutation_principal()
     settings = request.app.state.settings
     options = await build_registration_options(
         request.app.state.db,
@@ -372,7 +387,7 @@ async def account_add_passkey_options(request: Request) -> dict[str, Any]:
 
 @router.post("/v1/account/passkeys/verify", status_code=201)
 async def account_add_passkey_verify(request: Request, body: AddPasskeyVerifyRequest) -> dict[str, Any]:
-    principal = _req_principal()
+    principal = _req_account_mutation_principal()
     settings = request.app.state.settings
     db = request.app.state.db
     try:
@@ -405,7 +420,7 @@ async def account_add_passkey_verify(request: Request, body: AddPasskeyVerifyReq
 
 @router.delete("/v1/account/passkeys/{passkey_id}")
 async def account_delete_passkey(request: Request, passkey_id: str) -> dict[str, Any]:
-    principal = _req_principal()
+    principal = _req_account_mutation_principal()
     db = request.app.state.db
     try:
         deleted = await delete_passkey(db, user_id=principal.user_id, passkey_id=passkey_id)
@@ -434,7 +449,7 @@ async def account_list_tokens(request: Request) -> dict[str, Any]:
 
 @router.post("/v1/account/tokens", status_code=201)
 async def account_create_token(request: Request, body: CreateTokenRequest) -> dict[str, Any]:
-    principal = _req_principal()
+    principal = _req_account_mutation_principal()
     db = request.app.state.db
     try:
         token_meta, raw_token = await create_user_token(
@@ -465,7 +480,7 @@ async def account_create_token(request: Request, body: CreateTokenRequest) -> di
 
 @router.delete("/v1/account/tokens/{token_id}")
 async def account_revoke_token(request: Request, token_id: str) -> dict[str, Any]:
-    principal = _req_principal()
+    principal = _req_account_mutation_principal()
     db = request.app.state.db
     revoked = await revoke_user_token(db, user_id=principal.user_id, token_id=token_id)
     if not revoked:
@@ -492,7 +507,7 @@ async def account_list_sessions(request: Request) -> dict[str, Any]:
 
 @router.delete("/v1/account/sessions/{session_id}")
 async def account_revoke_session(request: Request, session_id: str) -> dict[str, Any]:
-    principal = _req_principal()
+    principal = _req_account_mutation_principal()
     revoked = await revoke_session(
         request.app.state.db,
         user_id=principal.user_id,

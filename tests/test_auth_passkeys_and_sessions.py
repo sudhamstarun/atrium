@@ -271,3 +271,87 @@ async def test_pat_hashing_scopes_revocation_and_bootstrap_compat(make_client, t
     assert me_boot["authenticated"] is True
     assert me_boot["user"]["user_id"] == ADMIN_USER_ID
     assert me_boot["user"]["auth_method"] == "bootstrap_token"
+
+
+async def test_pat_cannot_self_escalate_or_bypass_non_mail_scopes(make_client, tmp_path: Path) -> None:
+    client, app = await make_client(settings=make_settings(tmp_path))
+
+    # Mint a mail:read-only PAT
+    _meta, raw_pat = await create_user_token(
+        app.state.db,
+        user_id=ADMIN_USER_ID,
+        name="mail-read-only",
+        scopes=["mail:read"],
+    )
+    hdrs = {"Authorization": f"Bearer {raw_pat}"}
+
+    # Fix #2: PAT MUST be blocked (403) from mutating /v1/account/* (no self-escalation)
+    assert (
+        await client.post(
+            "/v1/account/tokens",
+            headers=hdrs,
+            json={"name": "escalated", "scopes": ["mcp", "mail:write", "chat", "approvals"]},
+        )
+    ).status_code == 403
+    assert (await client.post("/v1/account/passkeys/options", headers=hdrs, json={})).status_code == 403
+    assert (await client.delete("/v1/account/passkeys/any-id", headers=hdrs)).status_code == 403
+    assert (await client.delete("/v1/account/tokens/any-id", headers=hdrs)).status_code == 403
+    assert (await client.delete("/v1/account/sessions/any-id", headers=hdrs)).status_code == 403
+
+    # Fix #3: mail:read-only PAT MUST get 403 on approvals, audit, jobs, conversations, and chat
+    assert (await client.get("/v1/approvals", headers=hdrs)).status_code == 403
+    assert (await client.post("/v1/approvals/x/approve", headers=hdrs)).status_code == 403
+    assert (await client.post("/v1/approvals/x/reject", headers=hdrs)).status_code == 403
+    assert (await client.get("/v1/audit", headers=hdrs)).status_code == 403
+    assert (await client.get("/v1/jobs", headers=hdrs)).status_code == 403
+    assert (await client.get("/v1/jobs/runs", headers=hdrs)).status_code == 403
+    assert (await client.post("/v1/jobs/mail.triage/run", headers=hdrs, json={})).status_code == 403
+    assert (await client.get("/v1/conversations", headers=hdrs)).status_code == 403
+    assert (await client.get("/v1/conversations/x", headers=hdrs)).status_code == 403
+    assert (await client.delete("/v1/conversations/x", headers=hdrs)).status_code == 403
+    assert (await client.post("/v1/chat", headers=hdrs, json={"message": "hi"})).status_code == 403
+
+
+async def test_invite_rollback_on_webauthn_failure_preserves_invite(make_client, tmp_path: Path) -> None:
+    settings = make_settings(
+        tmp_path,
+        session_cookie_secure=False,
+        webauthn_rp_id="localhost",
+        webauthn_origins="http://localhost:8000,http://testserver",
+    )
+    client, app = await make_client(settings=settings)
+
+    inv_resp = await client.post(
+        "/v1/admin/invites",
+        headers=AUTH_HEADERS,
+        json={"email": "retry@example.com", "display_name": "Retry", "role": "member"},
+    )
+    inv_token = inv_resp.json()["invite_token"]
+    inv_id = inv_resp.json()["invite"]["id"]
+
+    opt1 = (await client.post(f"/auth/invite/{inv_token}/register/options", json={})).json()["options"]
+    # Simulate transient WebAuthn verification failure (e.g. cancelled Touch ID)
+    with patch("atrium.core.auth.verify_registration_response", side_effect=ValueError("cancelled")):
+        fail_resp = await client.post(
+            f"/auth/invite/{inv_token}/register/verify",
+            json={"challenge": opt1["challenge"], "device_name": "Mac", "credential": {"id": "c1"}},
+        )
+    assert fail_resp.status_code == 400
+
+    # Fix #4: Invite MUST remain unconsumed and usable on retry!
+    inv_row = await app.state.db.fetchone("SELECT consumed_at FROM user_invites WHERE id = ?", (inv_id,))
+    assert inv_row["consumed_at"] is None
+    assert (await client.get(f"/auth/invite/{inv_token}")).status_code == 200
+
+    # Retry succeeds cleanly
+    opt2 = (await client.post(f"/auth/invite/{inv_token}/register/options", json={})).json()["options"]
+    with patch(
+        "atrium.core.auth.verify_registration_response",
+        return_value=_fake_verified_reg(cred_id=b"retry-cred", pub_key=b"retry-pk"),
+    ):
+        ok_resp = await client.post(
+            f"/auth/invite/{inv_token}/register/verify",
+            json={"challenge": opt2["challenge"], "device_name": "Mac", "credential": {"id": "cmV0cnktY3JlZA"}},
+        )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["user"]["email"] == "retry@example.com"

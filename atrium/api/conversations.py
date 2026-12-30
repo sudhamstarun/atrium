@@ -8,9 +8,17 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from atrium.core.approvals import record_audit
-from atrium.core.auth import require_principal
+from atrium.core.auth import AuthForbiddenError, AuthPrincipal, require_principal, require_scope
 
 router = APIRouter(prefix="/v1/conversations", tags=["conversations"])
+
+
+def _req_chat_scope() -> AuthPrincipal:
+    principal = require_principal()
+    try:
+        return require_scope("chat", principal)
+    except AuthForbiddenError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 def _deserialize_message(row: dict[str, Any]) -> dict[str, Any]:
@@ -32,7 +40,7 @@ async def list_conversations(
     request: Request,
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
-    principal = require_principal()
+    principal = _req_chat_scope()
     db = request.app.state.db
     rows = await db.fetchall(
         """
@@ -52,7 +60,7 @@ async def list_conversations(
 
 @router.get("/{conversation_id}")
 async def get_conversation(request: Request, conversation_id: str) -> dict[str, Any]:
-    principal = require_principal()
+    principal = _req_chat_scope()
     db = request.app.state.db
     conv = await db.fetchone(
         "SELECT * FROM conversations WHERE id = ? AND user_id = ?",
@@ -72,7 +80,7 @@ async def get_conversation(request: Request, conversation_id: str) -> dict[str, 
 
 @router.delete("/{conversation_id}")
 async def delete_conversation(request: Request, conversation_id: str) -> dict[str, Any]:
-    principal = require_principal()
+    principal = _req_chat_scope()
     db = request.app.state.db
     conv = await db.fetchone(
         "SELECT id FROM conversations WHERE id = ? AND user_id = ?",
