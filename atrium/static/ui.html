@@ -3,273 +3,210 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Atrium — Smoke Test</title>
-  <style>
-    :root {
-      --bg: #0f1115;
-      --panel: #171a21;
-      --border: #2a2f3a;
-      --text: #eef1f7;
-      --muted: #98a2b3;
-      --accent: #4f8cff;
-      --ok: #2ecc71;
-      --warn: #f59e0b;
-      --err: #ef4444;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      display: flex;
-      flex-direction: column;
-      height: 100dvh;
-    }
-    header {
-      padding: 12px 14px;
-      border-bottom: 1px solid var(--border);
-      background: var(--panel);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    header h1 {
-      margin: 0;
-      font-size: 16px;
-      font-weight: 600;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .dot {
-      width: 9px; height: 9px; border-radius: 50%; background: var(--muted); display: inline-block;
-    }
-    .dot.ok { background: var(--ok); }
-    .dot.degraded { background: var(--warn); }
-    .dot.err { background: var(--err); }
-    .actions { display: flex; gap: 6px; }
-    button {
-      background: #232834;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 7px 11px;
-      font-size: 13px;
-      cursor: pointer;
-    }
-    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    #messages {
-      flex: 1;
-      overflow-y: auto;
-      padding: 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-    .msg {
-      max-width: 88%;
-      padding: 10px 12px;
-      border-radius: 12px;
-      line-height: 1.45;
-      font-size: 14px;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    .msg.user { align-self: flex-end; background: var(--accent); color: #fff; }
-    .msg.assistant { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); }
-    .msg.tool {
-      align-self: flex-start;
-      background: #131b26;
-      border: 1px dashed #355070;
-      color: #c2d4ea;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12px;
-    }
-    .msg.error { align-self: stretch; background: #2c1618; border: 1px solid #7f1d1d; color: #fecaca; }
-    #composer {
-      padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
-      border-top: 1px solid var(--border);
-      background: var(--panel);
-      display: flex;
-      gap: 8px;
-      align-items: flex-end;
-    }
-    textarea {
-      flex: 1;
-      background: var(--bg);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px;
-      font: inherit;
-      font-size: 14px;
-      resize: none;
-      max-height: 120px;
-    }
-    #meta {
-      padding: 4px 14px 8px;
-      font-size: 11px;
-      color: var(--muted);
-      background: var(--panel);
-      display: flex;
-      justify-content: space-between;
-    }
-  </style>
+  <meta name="theme-color" id="themeColorMeta" content="#181825" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Atrium" />
+  <title>Atrium</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/static/icon-192.png" />
+  <link rel="stylesheet" href="/static/app.css" />
 </head>
 <body>
-  <header>
-    <h1><span id="statusDot" class="dot"></span> Atrium</h1>
-    <div class="actions">
-      <button id="newBtn" type="button">New</button>
-      <button id="tokenBtn" type="button">Token</button>
-    </div>
-  </header>
-  <main id="messages"></main>
-  <form id="composer">
-    <textarea id="input" rows="1" placeholder="Ask Atrium..."></textarea>
-    <button id="sendBtn" class="primary" type="submit">Send</button>
-  </form>
-  <div id="meta">
-    <span id="convLabel">new conversation</span>
-    <span id="healthLabel">checking health…</span>
+  <div class="app-shell">
+    <!-- Navigation Rail (left sidebar on desktop, sticky bottom bar on mobile) -->
+    <nav class="nav-rail" aria-label="Primary navigation">
+      <div class="brand-row">
+        <img class="brand-logo" src="/static/icon.svg" alt="Atrium" />
+        <div>
+          <div class="brand-title">Atrium</div>
+          <div class="brand-sub">Control Plane</div>
+        </div>
+      </div>
+
+      <div class="nav-list" role="tablist">
+        <button class="nav-item active" type="button" role="tab" data-tab="inbox" aria-selected="true">
+          <span class="nav-icon" aria-hidden="true">&#9993;</span>
+          <span>Inbox</span>
+        </button>
+        <button class="nav-item" type="button" role="tab" data-tab="jobs" aria-selected="false">
+          <span class="nav-icon" aria-hidden="true">&#9881;</span>
+          <span>Jobs</span>
+        </button>
+        <button class="nav-item" type="button" role="tab" data-tab="activity" aria-selected="false">
+          <span class="nav-icon" aria-hidden="true">&#10003;</span>
+          <span>Activity</span>
+          <span id="activityBadge" class="nav-badge" hidden>0</span>
+        </button>
+        <button class="nav-item" type="button" role="tab" data-tab="chat" aria-selected="false">
+          <span class="nav-icon" aria-hidden="true">&#128172;</span>
+          <span>Chat</span>
+        </button>
+      </div>
+
+      <div class="rail-footer">
+        <span id="railVersion">Local-first · Tailscale</span>
+        <span>Mail: read-only</span>
+      </div>
+    </nav>
+
+    <!-- Header -->
+    <header class="top-bar">
+      <div class="top-left">
+        <div class="mobile-brand">
+          <img class="brand-logo" src="/static/icon.svg" alt="Atrium" />
+          <span class="brand-title">Atrium</span>
+        </div>
+        <h1 id="viewHeading" class="view-heading">Inbox</h1>
+      </div>
+
+      <div class="top-actions">
+        <button id="healthPill" class="health-pill" type="button" title="System Status">
+          <span id="healthDot" class="dot"></span>
+          <span id="healthLabel">Checking…</span>
+        </button>
+        <button id="themeBtn" class="btn btn-sm" type="button" title="Switch Theme">Auto</button>
+        <button id="tokenBtn" class="btn btn-sm" type="button" title="Bearer Token Settings">Token</button>
+      </div>
+    </header>
+
+    <!-- Views -->
+    <main class="main-area">
+      <!-- Tab 1: Inbox -->
+      <section id="view-inbox" class="view-panel" role="tabpanel" aria-label="Inbox">
+        <div class="account-strip" id="accountStrip"></div>
+        <div id="accountErrorPanel" class="account-error-box" hidden></div>
+
+        <div class="toolbar-row">
+          <input id="mailSearch" class="input search-input" type="search" placeholder="Search sender, subject, summary…" />
+          <select id="mailAccountFilter" class="select" aria-label="Filter by account">
+            <option value="">All accounts</option>
+          </select>
+          <label class="toggle-label">
+            <input id="mailShowDismissed" type="checkbox" />
+            <span>Dismissed</span>
+          </label>
+          <button id="syncNowBtn" class="btn btn-peach" type="button">Sync Now</button>
+        </div>
+
+        <div id="categoryChips" class="chip-strip" role="group" aria-label="Category filter"></div>
+        <div id="bulkBar" class="bulk-bar" hidden></div>
+        <div id="mailList" class="card-list"></div>
+      </section>
+
+      <!-- Tab 2: Jobs -->
+      <section id="view-jobs" class="view-panel" role="tabpanel" aria-label="Jobs" hidden>
+        <div class="section-heading">
+          <h2>Registered Jobs</h2>
+          <button id="jobsRefreshBtn" class="btn btn-sm" type="button">Refresh</button>
+        </div>
+        <div id="jobsRegistered" class="card-list"></div>
+
+        <div class="section-heading">
+          <h2>Run History</h2>
+          <span id="jobsPollNote" class="muted"></span>
+        </div>
+        <div id="jobsRuns" class="card-list"></div>
+      </section>
+
+      <!-- Tab 3: Activity (Approvals + Audit Log) -->
+      <section id="view-activity" class="view-panel" role="tabpanel" aria-label="Activity" hidden>
+        <div class="section-heading">
+          <h2>Pending Approvals</h2>
+          <button id="activityRefreshBtn" class="btn btn-sm" type="button">Refresh</button>
+        </div>
+        <div id="approvalsList" class="card-list"></div>
+
+        <div class="section-heading">
+          <h2>Audit Log</h2>
+        </div>
+        <div id="auditFilterChips" class="chip-strip" role="group" aria-label="Filter audit log"></div>
+        <div id="auditList" class="card-list"></div>
+      </section>
+
+      <!-- Tab 4: Chat -->
+      <section id="view-chat" class="view-panel chat-panel" role="tabpanel" aria-label="Chat" hidden>
+        <div class="chat-layout">
+          <div id="drawerScrim" class="drawer-scrim" hidden></div>
+          <aside id="convDrawer" class="conv-drawer" aria-label="Conversations">
+            <div class="conv-drawer-head">
+              <button id="newChatBtn" class="btn btn-primary btn-sm" type="button">+ New Chat</button>
+              <button id="drawerCloseBtn" class="btn btn-ghost btn-sm" type="button" aria-label="Close drawer">&times;</button>
+            </div>
+            <div id="convList" class="conv-list"></div>
+          </aside>
+
+          <div class="chat-main">
+            <div class="chat-topbar">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                <button id="drawerToggleBtn" class="btn btn-sm" type="button">Chats</button>
+                <span id="chatTitleLabel" class="chat-title-label">New conversation</span>
+              </div>
+              <button id="chatQuickNewBtn" class="btn btn-ghost btn-sm" type="button">New</button>
+            </div>
+            <div id="chatMessages" class="chat-messages"></div>
+            <form id="chatComposer" class="chat-composer">
+              <textarea id="chatInput" rows="1" placeholder="Ask Atrium…"></textarea>
+              <button id="chatSendBtn" class="btn btn-primary" type="submit">Send</button>
+            </form>
+          </div>
+        </div>
+      </section>
+    </main>
   </div>
 
-  <script>
-    const TOKEN_KEY = "atrium_bearer_token";
-    const messagesEl = document.getElementById("messages");
-    const inputEl = document.getElementById("input");
-    const sendBtn = document.getElementById("sendBtn");
-    const statusDot = document.getElementById("statusDot");
-    const healthLabel = document.getElementById("healthLabel");
-    const convLabel = document.getElementById("convLabel");
-    let conversationId = null;
+  <!-- Token Settings Modal -->
+  <div id="tokenModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="tokenModalTitle" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="tokenModalTitle">Atrium Bearer Token</h2>
+        <button id="tokenModalClose" class="btn btn-ghost btn-sm" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="tokenModalHint" style="margin:0;">Enter your Atrium API Bearer token. Stored locally in your browser (<code>atrium_token</code>).</p>
+        <input id="tokenInput" class="input mono" type="password" autocomplete="off" placeholder="atr_…" />
+      </div>
+      <div class="modal-actions">
+        <button id="tokenClearBtn" class="btn btn-danger" type="button">Sign Out / Clear</button>
+        <button id="tokenSaveBtn" class="btn btn-primary" type="button">Save Token</button>
+      </div>
+    </div>
+  </div>
 
-    function getToken() { return localStorage.getItem(TOKEN_KEY) || ""; }
-    function promptToken() {
-      const next = prompt("Enter Atrium Bearer token (stored in localStorage):", getToken());
-      if (next !== null) {
-        localStorage.setItem(TOKEN_KEY, next.trim());
-        checkHealth();
-      }
-    }
+  <!-- System Status Modal -->
+  <div id="statusModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="statusModalTitle" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="statusModalTitle">System Status</h2>
+        <button id="statusModalClose" class="btn btn-ghost btn-sm" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div id="statusModalBody" class="modal-body"></div>
+      <div class="modal-actions">
+        <button id="statusRefreshBtn" class="btn" type="button">Refresh</button>
+        <button id="statusDoneBtn" class="btn btn-primary" type="button">Done</button>
+      </div>
+    </div>
+  </div>
 
-    function addMsg(cls, text) {
-      const el = document.createElement("div");
-      el.className = `msg ${cls}`;
-      el.textContent = text;
-      messagesEl.appendChild(el);
-      messagesEl.scrollTop = messagesEl.scrollHeight;
-      return el;
-    }
+  <!-- Confirm Modal -->
+  <div id="confirmModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="confirmModalTitle">Confirm Action</h2>
+        <button id="confirmModalClose" class="btn btn-ghost btn-sm" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div id="confirmModalBody" class="modal-body"></div>
+      <div class="modal-actions">
+        <button id="confirmCancelBtn" class="btn" type="button">Cancel</button>
+        <button id="confirmOkBtn" class="btn btn-danger" type="button">Confirm</button>
+      </div>
+    </div>
+  </div>
 
-    async function checkHealth() {
-      try {
-        const headers = {};
-        const tok = getToken();
-        if (tok) headers["Authorization"] = `Bearer ${tok}`;
-        const res = await fetch("/health", { headers });
-        const data = await res.json();
-        statusDot.className = `dot ${data.status === "ok" ? "ok" : "degraded"}`;
-        const models = (data.loaded_models || []).map(m => m.name).join(", ");
-        healthLabel.textContent = data.ollama_reachable
-          ? `ollama up${models ? " · " + models : ""}`
-          : "ollama unreachable";
-      } catch (e) {
-        statusDot.className = "dot err";
-        healthLabel.textContent = "health error";
-      }
-    }
+  <!-- Toasts -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-    document.getElementById("tokenBtn").addEventListener("click", promptToken);
-    document.getElementById("newBtn").addEventListener("click", () => {
-      conversationId = null;
-      convLabel.textContent = "new conversation";
-      messagesEl.innerHTML = "";
-    });
-
-    document.getElementById("composer").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const text = inputEl.value.trim();
-      if (!text) return;
-      if (!getToken()) { promptToken(); if (!getToken()) return; }
-
-      inputEl.value = "";
-      sendBtn.disabled = true;
-      addMsg("user", text);
-      let assistantEl = null;
-
-      try {
-        const res = await fetch("/v1/chat", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${getToken()}`,
-          },
-          body: JSON.stringify({
-            conversation_id: conversationId,
-            message: text,
-            enable_tools: true,
-          }),
-        });
-
-        if (!res.ok) {
-          const errText = await res.text();
-          addMsg("error", `HTTP ${res.status}: ${errText}`);
-          return;
-        }
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split(/\r?\n\r?\n/);
-          buffer = frames.pop() || "";
-
-          for (const frame of frames) {
-            let eventName = "message";
-            const dataLines = [];
-            for (const line of frame.split(/\r?\n/)) {
-              if (line.startsWith("event:")) eventName = line.slice(6).trim();
-              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
-            }
-            if (!dataLines.length) continue;
-            const payload = JSON.parse(dataLines.join("\n"));
-
-            if (payload.conversation_id && !conversationId) {
-              conversationId = payload.conversation_id;
-              convLabel.textContent = `conv ${conversationId.slice(0, 8)}`;
-            }
-            if (eventName === "delta") {
-              if (!assistantEl) assistantEl = addMsg("assistant", "");
-              assistantEl.textContent += payload.content;
-              messagesEl.scrollTop = messagesEl.scrollHeight;
-            } else if (eventName === "tool_call") {
-              assistantEl = null;
-              addMsg("tool", `→ ${payload.name}(${JSON.stringify(payload.arguments)})`);
-            } else if (eventName === "tool_result") {
-              addMsg("tool", `← ${payload.name} [${payload.status}, ${payload.duration_ms}ms]\n${JSON.stringify(payload.result, null, 2)}`);
-            } else if (eventName === "error") {
-              addMsg("error", `${payload.code}: ${payload.message}`);
-            }
-          }
-        }
-      } catch (err) {
-        addMsg("error", `Stream error: ${err.message}`);
-      } finally {
-        sendBtn.disabled = false;
-        checkHealth();
-      }
-    });
-
-    if (!getToken()) promptToken();
-    else checkHealth();
-  </script>
+  <script type="module" src="/static/app.js"></script>
 </body>
 </html>

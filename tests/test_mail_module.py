@@ -397,3 +397,165 @@ async def test_mail_triage_error_isolation_rest_and_mcp_parity(make_client) -> N
     res_resp = await client.post(f"/v1/mail/items/{item_id}/restore", headers=AUTH_HEADERS)
     assert res_resp.status_code == 200 and res_resp.json()["item"]["dismissed"] is False
     assert (await client.get("/v1/mail/summary", headers=AUTH_HEADERS)).json()["total"] == 2
+
+
+async def test_mail_recategorize_and_bulk_dismiss_audit(make_client) -> None:
+    """Verify local-only recategorize & bulk-dismiss validation and audit_log entries."""
+    store = EnvSecretStore(
+        initial={
+            "op://Atrium/Atrium API/token": "atr_test_secret_token_12345",
+            "op://Atrium/Mail - gmail/password": "pw",
+        }
+    )
+
+    class _FixtureProvider:
+        async def fetch_messages(self, **_kwargs) -> FetchResult:
+            return FetchResult(
+                messages=[
+                    RawMessage(
+                        external_id="m1",
+                        sender="promo@shop.example",
+                        subject="Weekend sale 50% off",
+                        body_text="Big sale",
+                        received_at="2026-12-30T10:00:00Z",
+                        snippet="Big sale",
+                    ),
+                    RawMessage(
+                        external_id="m2",
+                        sender="news@digest.example",
+                        subject="Weekly roundup",
+                        body_text="Top links",
+                        received_at="2026-12-30T09:00:00Z",
+                        snippet="Top links",
+                    ),
+                    RawMessage(
+                        external_id="m3",
+                        sender="bank@bank.example",
+                        subject="Monthly statement",
+                        body_text="Statement ready",
+                        received_at="2026-12-30T08:00:00Z",
+                        snippet="Statement ready",
+                    ),
+                ],
+                cursor={"last_uid": 3},
+            )
+
+    responses = [
+        {"category": "noise", "urgency": 1, "summary": "Sale promo", "action_hint": None},
+        {"category": "noise", "urgency": 1, "summary": "Newsletter", "action_hint": None},
+        {"category": "finance", "urgency": 3, "summary": "Bank statement", "action_hint": "Review"},
+    ]
+    call_idx = 0
+
+    def chat_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        content = json.dumps(responses[call_idx])
+        call_idx += 1
+        return httpx.Response(
+            200,
+            content=make_sse_bytes([{"choices": [{"index": 0, "delta": {"content": content}, "finish_reason": "stop"}]}]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client, app = await make_client(
+        secret_store=store,
+        mail_provider_factory=lambda _a, _s, _c: _FixtureProvider(),
+        transport=make_ollama_transport(chat_handler=chat_handler),
+    )
+
+    await add_mail_account(
+        app.state.db,
+        label="gmail",
+        provider="imap",
+        email_address="me@gmail.com",
+        secret_ref="op://Atrium/Mail - gmail/password",
+    )
+
+    sync_resp = await client.post("/v1/mail/sync", headers=AUTH_HEADERS)
+    assert sync_resp.status_code == 202
+    job_id = sync_resp.json()["job_id"]
+    for _ in range(50):
+        run = (await client.get(f"/v1/jobs/runs/{job_id}", headers=AUTH_HEADERS)).json()["run"]
+        if run["status"] == "succeeded":
+            break
+        await asyncio.sleep(0.01)
+    assert run["status"] == "succeeded"
+
+    items = (await client.get("/v1/mail/items", headers=AUTH_HEADERS)).json()["items"]
+    by_subj = {i["subject"]: i for i in items}
+    promo_id = by_subj["Weekend sale 50% off"]["id"]
+
+    # Recategorize: valid update
+    ok_resp = await client.post(
+        f"/v1/mail/items/{promo_id}/category",
+        headers=AUTH_HEADERS,
+        json={"category": "subscriptions"},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["item"]["category"] == "subscriptions"
+
+    # Recategorize: invalid category -> 422
+    bad_cat = await client.post(
+        f"/v1/mail/items/{promo_id}/category",
+        headers=AUTH_HEADERS,
+        json={"category": "totally_invalid"},
+    )
+    assert bad_cat.status_code == 422
+
+    # Recategorize: unknown item_id -> 404
+    missing = await client.post(
+        "/v1/mail/items/does-not-exist/category",
+        headers=AUTH_HEADERS,
+        json={"category": "noise"},
+    )
+    assert missing.status_code == 404
+
+    # Bulk dismiss: empty / unfiltered payload -> 422 guard
+    assert (
+        await client.post("/v1/mail/items/bulk-dismiss", headers=AUTH_HEADERS, json={})
+    ).status_code == 422
+    assert (
+        await client.post(
+            "/v1/mail/items/bulk-dismiss",
+            headers=AUTH_HEADERS,
+            json={"item_ids": [], "account_id": "   "},
+        )
+    ).status_code == 422
+
+    # Bulk dismiss: filtered by category (only the remaining noise newsletter)
+    bulk_resp = await client.post(
+        "/v1/mail/items/bulk-dismiss",
+        headers=AUTH_HEADERS,
+        json={"category": "noise"},
+    )
+    assert bulk_resp.status_code == 200
+    assert bulk_resp.json()["dismissed_count"] == 1
+
+    # Verify audit_log entries for both mail.recategorized and mail.bulk_dismissed
+    audit_entries = (await client.get("/v1/audit?module=mail", headers=AUTH_HEADERS)).json()["entries"]
+    by_action = {e["action"]: e for e in audit_entries}
+    assert "mail.recategorized" in by_action
+    assert by_action["mail.recategorized"]["target_id"] == promo_id
+    assert by_action["mail.recategorized"]["detail"]["old_category"] == "noise"
+    assert by_action["mail.recategorized"]["detail"]["new_category"] == "subscriptions"
+    assert "mail.bulk_dismissed" in by_action
+    assert by_action["mail.bulk_dismissed"]["detail"]["dismissed_count"] == 1
+    assert by_action["mail.bulk_dismissed"]["detail"]["category"] == "noise"
+
+    # Remaining undismissed items: subscriptions (promo) + finance (statement)
+    remaining = (await client.get("/v1/mail/summary", headers=AUTH_HEADERS)).json()
+    assert remaining["total"] == 2
+    assert remaining["by_category"] == {"subscriptions": 1, "finance": 1}
+
+    # Summary respects optional account_id filter for per-account chip counts
+    gmail_id = remaining["accounts"][0]["id"]
+    scoped = (
+        await client.get(f"/v1/mail/summary?account_id={gmail_id}", headers=AUTH_HEADERS)
+    ).json()
+    assert scoped["total"] == 2
+    assert scoped["by_category"] == {"subscriptions": 1, "finance": 1}
+    other = (
+        await client.get("/v1/mail/summary?account_id=nonexistent-acct", headers=AUTH_HEADERS)
+    ).json()
+    assert other["total"] == 0
+    assert other["by_category"] == {}

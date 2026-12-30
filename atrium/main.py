@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 from starlette.routing import Route
 
 from atrium import __version__
@@ -130,6 +131,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.add_middleware(BearerAuthMiddleware, protected_prefixes=("/v1", "/mcp"))
+    app.mount("/static", StaticFiles(directory=str(ui.STATIC_DIR)), name="static")
 
     app.include_router(health.router)
     app.include_router(chat.router)

@@ -8,8 +8,10 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel
 
 from atrium.config import Settings
+from atrium.core.approvals import record_audit
 from atrium.core.db import Database, new_id, utc_now_iso
 from atrium.core.registry import AtriumModule, JobDef, ResourceDef, ToolDef
 from atrium.core.scheduler import JobAlreadyRunningError, JobContext, Scheduler
@@ -17,9 +19,19 @@ from atrium.core.secrets import SecretStore
 from atrium.modules.mail.providers.base import MailProvider
 from atrium.modules.mail.providers.imap import ImapMailProvider
 from atrium.modules.mail.providers.ms_graph import MsGraphMailProvider
-from atrium.modules.mail.triage import sync_and_triage_account
+from atrium.modules.mail.triage import MailCategory, sync_and_triage_account
 
 logger = logging.getLogger(__name__)
+
+
+class RecategorizeRequest(BaseModel):
+    category: MailCategory
+
+
+class BulkDismissRequest(BaseModel):
+    category: MailCategory | None = None
+    account_id: str | None = None
+    item_ids: list[str] | None = None
 
 ProviderFactory = Callable[[dict[str, Any], SecretStore, Settings], MailProvider]
 
@@ -244,9 +256,14 @@ class MailModule(AtriumModule):
         @router.get("/summary")
         async def summary(
             include_dismissed: bool = Query(default=False),
+            account_id: str | None = Query(default=None),
             limit: int = Query(default=20, ge=1, le=100),
         ) -> dict[str, Any]:
-            return await self.build_summary(limit=limit, include_dismissed=include_dismissed)
+            return await self.build_summary(
+                limit=limit,
+                include_dismissed=include_dismissed,
+                account_id=account_id,
+            )
 
         @router.get("/items")
         async def list_items(
@@ -273,6 +290,29 @@ class MailModule(AtriumModule):
             if item is None:
                 raise HTTPException(status_code=404, detail=f"Mail item {item_id!r} not found.")
             return {"item": item}
+
+        @router.post("/items/bulk-dismiss")
+        async def bulk_dismiss_items(body: BulkDismissRequest) -> dict[str, Any]:
+            clean_ids = [i.strip() for i in (body.item_ids or []) if i and i.strip()]
+            clean_account = body.account_id.strip() if body.account_id and body.account_id.strip() else None
+            if body.category is None and clean_account is None and not clean_ids:
+                raise HTTPException(
+                    status_code=422,
+                    detail="At least one filter (category, account_id, or non-empty item_ids) is required.",
+                )
+            count = await self.bulk_dismiss(
+                category=body.category,
+                account_id=clean_account,
+                item_ids=clean_ids or None,
+            )
+            return {"dismissed_count": count}
+
+        @router.post("/items/{item_id}/category")
+        async def recategorize_item(item_id: str, body: RecategorizeRequest) -> dict[str, Any]:
+            updated = await self.recategorize_item(item_id, body.category)
+            if updated is None:
+                raise HTTPException(status_code=404, detail=f"Mail item {item_id!r} not found.")
+            return {"item": updated}
 
         @router.post("/items/{item_id}/dismiss")
         async def dismiss_item(item_id: str) -> dict[str, Any]:
@@ -408,19 +448,102 @@ class MailModule(AtriumModule):
             return None
         return await self.get_item_by_id(item_id)
 
+    async def recategorize_item(self, item_id: str, category: MailCategory) -> dict[str, Any] | None:
+        existing = await self.get_item_by_id(item_id)
+        if existing is None:
+            return None
+        old_category = existing["category"]
+        await self._db.execute(
+            "UPDATE mail_items SET category = ? WHERE id = ?",
+            (category, item_id),
+        )
+        await record_audit(
+            self._db,
+            actor="pwa",
+            module=self.name,
+            action="mail.recategorized",
+            target_type="mail_item",
+            target_id=item_id,
+            status="ok",
+            detail={
+                "old_category": old_category,
+                "new_category": category,
+                "subject": existing.get("subject"),
+                "sender": existing.get("sender"),
+            },
+        )
+        return await self.get_item_by_id(item_id)
+
+    async def bulk_dismiss(
+        self,
+        *,
+        category: MailCategory | None = None,
+        account_id: str | None = None,
+        item_ids: list[str] | None = None,
+    ) -> int:
+        clauses: list[str] = ["dismissed = 0"]
+        params: list[Any] = []
+        if category is not None:
+            clauses.append("category = ?")
+            params.append(category)
+        if account_id is not None:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        if item_ids:
+            placeholders = ", ".join("?" for _ in item_ids)
+            clauses.append(f"id IN ({placeholders})")
+            params.extend(item_ids)
+        if len(clauses) == 1:
+            raise ValueError("bulk_dismiss requires at least one explicit filter.")
+
+        cursor = await self._db.execute(
+            f"UPDATE mail_items SET dismissed = 1 WHERE {' AND '.join(clauses)}",
+            tuple(params),
+        )
+        dismissed_count = int(cursor.rowcount or 0)
+        await record_audit(
+            self._db,
+            actor="pwa",
+            module=self.name,
+            action="mail.bulk_dismissed",
+            target_type="mail_item",
+            target_id=None,
+            status="ok",
+            detail={
+                "dismissed_count": dismissed_count,
+                "category": category,
+                "account_id": account_id,
+                "item_ids": item_ids,
+            },
+        )
+        return dismissed_count
+
     async def build_summary(
         self,
         *,
         limit: int = 20,
         include_dismissed: bool = False,
+        account_id: str | None = None,
     ) -> dict[str, Any]:
-        dismiss_clause = "" if include_dismissed else "WHERE dismissed = 0"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not include_dismissed:
+            clauses.append("dismissed = 0")
+        if account_id:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         count_rows = await self._db.fetchall(
-            f"SELECT category, COUNT(*) AS count FROM mail_items {dismiss_clause} GROUP BY category"
+            f"SELECT category, COUNT(*) AS count FROM mail_items {where} GROUP BY category",
+            tuple(params),
         )
         counts = {row["category"]: int(row["count"]) for row in count_rows}
         total = sum(counts.values())
-        items = await self.query_items(include_dismissed=include_dismissed, limit=limit)
+        items = await self.query_items(
+            include_dismissed=include_dismissed,
+            account_id=account_id,
+            limit=limit,
+        )
         accounts = await self.list_accounts()
         return {
             "trust_boundary": "untrusted_external_email",
