@@ -156,27 +156,46 @@ class OnePasswordSecretStore:
     ) -> str:
         ref = format_op_ref(self.vault, item_title, field)
         # Check if item already exists so we edit in place rather than creating duplicates.
-        rc_get, _, err_get = await self._run_op(
+        rc_get, out_get, err_get = await self._run_op(
             ["item", "get", item_title, "--vault", self.vault, "--format", "json"]
         )
         if rc_get == 0:
+            try:
+                item_doc = json.loads(out_get)
+            except json.JSONDecodeError as exc:
+                raise SecretStoreError(
+                    f"op item get returned invalid JSON for {item_title!r}: {exc}"
+                ) from exc
+
+            fields = item_doc.setdefault("fields", [])
+            updated = False
+            for entry in fields:
+                if entry.get("label") == field or entry.get("id") == field:
+                    entry["value"] = value
+                    updated = True
+                    break
+            if not updated:
+                fields.append(
+                    {
+                        "id": field,
+                        "label": field,
+                        "type": "CONCEALED",
+                        "value": value,
+                    }
+                )
+
+            # Pipe updated item JSON over stdin so secrets never appear on CLI argv.
             rc, _, stderr = await self._run_op(
-                [
-                    "item",
-                    "edit",
-                    item_title,
-                    "--vault",
-                    self.vault,
-                    f"{field}={value}",
-                ]
+                ["item", "edit", item_title, "--vault", self.vault],
+                stdin_bytes=json.dumps(item_doc).encode("utf-8"),
             )
             if rc != 0:
                 raise SecretStoreError(
                     f"op item edit failed for {item_title!r}.{field}: {stderr or f'exit {rc}'}"
                 )
         elif self._is_not_found_error(err_get):
-            # Pipe item JSON template via stdin so secrets are not passed on the CLI argv.
-            field_type = "CONCEALED"
+            # Pipe item JSON template via stdin (`-` required by op CLI v2) so secrets
+            # are never passed on CLI argv.
             template = {
                 "title": item_title,
                 "category": category.upper().replace(" ", "_"),
@@ -184,13 +203,13 @@ class OnePasswordSecretStore:
                     {
                         "id": field,
                         "label": field,
-                        "type": field_type,
+                        "type": "CONCEALED",
                         "value": value,
                     }
                 ],
             }
             rc, _, stderr = await self._run_op(
-                ["item", "create", "--vault", self.vault, "--category", category],
+                ["item", "create", "-", "--vault", self.vault],
                 stdin_bytes=json.dumps(template).encode("utf-8"),
             )
             if rc != 0:

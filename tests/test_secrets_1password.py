@@ -101,21 +101,38 @@ async def test_op_put_creates_via_stdin_when_missing() -> None:
     assert ref == "op://Atrium/Mail - gmail/password"
     assert calls[0][0] == ("op", "item", "get", "Mail - gmail", "--vault", "Atrium", "--format", "json")
     create_args, create_stdin = calls[1]
-    assert create_args == ("op", "item", "create", "--vault", "Atrium", "--category", "Password")
+    assert create_args == ("op", "item", "create", "-", "--vault", "Atrium")
     # Secret must travel over stdin JSON, never on CLI argv.
     assert "abcd-efgh-ijkl" not in " ".join(create_args)
     assert create_stdin is not None
     template = json.loads(create_stdin.decode("utf-8"))
     assert template["title"] == "Mail - gmail"
+    assert template["category"] == "PASSWORD"
     assert template["fields"][0]["value"] == "abcd-efgh-ijkl"
 
 
 async def test_op_put_edits_existing_item_and_updates_cache() -> None:
-    calls: list[tuple[str, ...]] = []
+    calls: list[tuple[tuple[str, ...], bytes | None]] = []
+    existing_item = {
+        "id": "item-1",
+        "title": "Atrium API",
+        "fields": [{"id": "token", "label": "token", "type": "CONCEALED", "value": "old_tok"}],
+    }
 
     async def fake_exec(*args: str, **_kwargs):
-        calls.append(args)
-        return _FakeProc(0, stdout="{}")
+        if args[1:3] == ("item", "get"):
+            proc = _FakeProc(0, stdout=json.dumps(existing_item))
+            calls.append((args, None))
+            return proc
+        proc = _FakeProc(0, stdout="{}")
+        orig_communicate = proc.communicate
+
+        async def wrapped(input: bytes | None = None):  # noqa: A002
+            calls.append((args, input))
+            return await orig_communicate(input=input)
+
+        proc.communicate = wrapped  # type: ignore[method-assign]
+        return proc
 
     store = OnePasswordSecretStore(vault="Atrium", cache_ttl_seconds=60.0)
     with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
@@ -124,10 +141,13 @@ async def test_op_put_edits_existing_item_and_updates_cache() -> None:
 
     assert ref == "op://Atrium/Atrium API/token"
     assert cached == "new_tok_123"
-    assert calls == [
-        ("op", "item", "get", "Atrium API", "--vault", "Atrium", "--format", "json"),
-        ("op", "item", "edit", "Atrium API", "--vault", "Atrium", "token=new_tok_123"),
-    ]
+    assert calls[0][0] == ("op", "item", "get", "Atrium API", "--vault", "Atrium", "--format", "json")
+    edit_args, edit_stdin = calls[1]
+    assert edit_args == ("op", "item", "edit", "Atrium API", "--vault", "Atrium")
+    assert "new_tok_123" not in " ".join(edit_args)
+    assert edit_stdin is not None
+    updated_doc = json.loads(edit_stdin.decode("utf-8"))
+    assert updated_doc["fields"][0]["value"] == "new_tok_123"
 
 
 async def test_env_secret_store_and_ref_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
