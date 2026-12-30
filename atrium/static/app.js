@@ -3,6 +3,7 @@
 import {
   THEME_KEY,
   apiFetch,
+  b64urlToBuffer,
   clearEl,
   el,
   formatBytes,
@@ -11,6 +12,8 @@ import {
   formatUptime,
   getToken,
   relativeTime,
+  serializeAuthenticationCredential,
+  serializeRegistrationCredential,
   setToken,
   setUnauthorizedHandler,
 } from "/static/api.js";
@@ -45,6 +48,9 @@ const TAB_TITLES = {
 const state = {
   activeTab: "inbox",
   theme: localStorage.getItem(THEME_KEY) || "auto",
+  user: null,
+  sessionId: null,
+  inviteToken: null,
   tailscaleAuth: false,
   tailscaleUser: null,
   health: null,
@@ -146,6 +152,39 @@ const ui = {
   tokenInput: $("tokenInput"),
   tokenClearBtn: $("tokenClearBtn"),
   tokenSaveBtn: $("tokenSaveBtn"),
+  accountDoneBtn: $("accountDoneBtn"),
+  accountProfileTile: $("accountProfileTile"),
+  addPasskeyBtn: $("addPasskeyBtn"),
+  accountPasskeysList: $("accountPasskeysList"),
+  newTokenNameInput: $("newTokenNameInput"),
+  createPatBtn: $("createPatBtn"),
+  createdTokenSecretBox: $("createdTokenSecretBox"),
+  accountTokensList: $("accountTokensList"),
+  accountSessionsList: $("accountSessionsList"),
+  adminSection: $("adminSection"),
+  adminInviteEmail: $("adminInviteEmail"),
+  adminInviteName: $("adminInviteName"),
+  adminCreateInviteBtn: $("adminCreateInviteBtn"),
+  adminInviteLinkBox: $("adminInviteLinkBox"),
+  adminUsersList: $("adminUsersList"),
+
+  authOverlay: $("authOverlay"),
+  authTitle: $("authTitle"),
+  authSubtitle: $("authSubtitle"),
+  authLoginView: $("authLoginView"),
+  loginEmailInput: $("loginEmailInput"),
+  passkeyLoginBtn: $("passkeyLoginBtn"),
+  toggleLegacyTokenBtn: $("toggleLegacyTokenBtn"),
+  legacyTokenBox: $("legacyTokenBox"),
+  loginTokenInput: $("loginTokenInput"),
+  loginTokenSaveBtn: $("loginTokenSaveBtn"),
+  authErrorBox: $("authErrorBox"),
+  authInviteView: $("authInviteView"),
+  inviteInfoTile: $("inviteInfoTile"),
+  inviteDeviceName: $("inviteDeviceName"),
+  inviteCreatePasskeyBtn: $("inviteCreatePasskeyBtn"),
+  inviteCancelBtn: $("inviteCancelBtn"),
+  inviteErrorBox: $("inviteErrorBox"),
 
   statusModal: $("statusModal"),
   statusModalClose: $("statusModalClose"),
@@ -247,38 +286,542 @@ lightMediaQuery.addEventListener("change", () => {
   if (state.theme === "auto") applyTheme("auto");
 });
 
-// ---------- Token Modal ----------
+// ---------- Passkey Auth, Invite Onboarding & Account Modal ----------
+
+function updateHeaderAccountButton() {
+  if (state.user) {
+    ui.tokenBtn.textContent = state.user.display_name || state.user.slug || "Account";
+    ui.tokenBtn.title = `${state.user.email} (${state.user.role} · ${state.user.auth_method})`;
+  } else if (state.tailscaleAuth && !getToken()) {
+    ui.tokenBtn.textContent = "Tailscale";
+    ui.tokenBtn.title = `Signed in via Tailscale (${state.tailscaleUser || "verified"})`;
+  } else {
+    ui.tokenBtn.textContent = "Account";
+    ui.tokenBtn.title = "Account, Passkeys & Tokens";
+  }
+}
+
+function showAuthError(box, message) {
+  if (!message) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  box.textContent = message;
+  box.hidden = false;
+}
+
+function openAuthOverlay(message = null) {
+  ui.authLoginView.hidden = false;
+  ui.authInviteView.hidden = true;
+  ui.authTitle.textContent = "Sign in to Atrium";
+  ui.authSubtitle.textContent = "Passwordless · Passkey protected";
+  showAuthError(ui.authErrorBox, message);
+  ui.authOverlay.hidden = false;
+}
+
+function closeAuthOverlay() {
+  ui.authOverlay.hidden = true;
+  showAuthError(ui.authErrorBox, null);
+  showAuthError(ui.inviteErrorBox, null);
+}
+
+async function fetchAuthMe() {
+  try {
+    const data = await apiFetch("/auth/me", { skipAuthPrompt: true });
+    if (data && data.authenticated && data.user) {
+      state.user = data.user;
+      state.sessionId = data.session_id || null;
+      if (data.user.auth_method === "tailscale") {
+        state.tailscaleAuth = true;
+        state.tailscaleUser = data.user.email;
+      }
+    } else {
+      state.user = null;
+      state.sessionId = null;
+    }
+  } catch {
+    state.user = null;
+    state.sessionId = null;
+  }
+  updateHeaderAccountButton();
+  return state.user;
+}
+
+function toRequestOptions(options) {
+  const pub = { ...options };
+  pub.challenge = b64urlToBuffer(options.challenge);
+  if (Array.isArray(options.allowCredentials)) {
+    pub.allowCredentials = options.allowCredentials.map((c) => ({
+      ...c,
+      id: b64urlToBuffer(c.id),
+    }));
+  }
+  return pub;
+}
+
+function toCreationOptions(options) {
+  const pub = { ...options };
+  pub.challenge = b64urlToBuffer(options.challenge);
+  pub.user = { ...options.user, id: b64urlToBuffer(options.user.id) };
+  if (Array.isArray(options.excludeCredentials)) {
+    pub.excludeCredentials = options.excludeCredentials.map((c) => ({
+      ...c,
+      id: b64urlToBuffer(c.id),
+    }));
+  }
+  return pub;
+}
+
+async function handlePasskeyLogin() {
+  showAuthError(ui.authErrorBox, null);
+  if (!window.PublicKeyCredential || !navigator.credentials) {
+    showAuthError(ui.authErrorBox, "This browser does not support Passkeys (WebAuthn). Use an API Token instead.");
+    return;
+  }
+  ui.passkeyLoginBtn.disabled = true;
+  ui.passkeyLoginBtn.textContent = "Waiting for Passkey…";
+  try {
+    const emailHint = ui.loginEmailInput.value.trim() || null;
+    const optResp = await apiFetch("/auth/login/options", {
+      method: "POST",
+      body: { email: emailHint },
+      skipAuthPrompt: true,
+    });
+    const opts = optResp.options;
+    const cred = await navigator.credentials.get({ publicKey: toRequestOptions(opts) });
+    if (!cred) throw new Error("Passkey sign-in cancelled.");
+
+    const verifyResp = await apiFetch("/auth/login/verify", {
+      method: "POST",
+      body: {
+        challenge: opts.challenge,
+        credential: serializeAuthenticationCredential(cred),
+      },
+      skipAuthPrompt: true,
+    });
+    setToken("");
+    state.user = verifyResp.user;
+    state.sessionId = verifyResp.session_id || null;
+    closeAuthOverlay();
+    await fetchAuthMe();
+    toast(`Welcome back, ${state.user.display_name}!`, "ok");
+    await refreshAll();
+  } catch (err) {
+    showAuthError(ui.authErrorBox, err.message || "Passkey sign-in failed.");
+  } finally {
+    ui.passkeyLoginBtn.disabled = false;
+    ui.passkeyLoginBtn.textContent = "Sign in with Passkey";
+  }
+}
+
+function getInviteTokenFromHash() {
+  const hash = window.location.hash || "";
+  const match = hash.match(/invite=([^&]+)/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+async function openInviteOnboarding(rawToken) {
+  state.inviteToken = rawToken;
+  ui.authLoginView.hidden = true;
+  ui.authInviteView.hidden = false;
+  showAuthError(ui.inviteErrorBox, null);
+  clearEl(ui.inviteInfoTile);
+  ui.inviteCreatePasskeyBtn.disabled = true;
+  ui.authOverlay.hidden = false;
+
+  try {
+    const resp = await apiFetch(`/auth/invite/${encodeURIComponent(rawToken)}`, {
+      skipAuthPrompt: true,
+    });
+    const inv = resp.invite;
+    ui.authTitle.textContent = inv.is_recovery ? "Recover Your Passkey" : "Welcome to Atrium";
+    ui.authSubtitle.textContent = inv.is_recovery
+      ? "Enroll a new Passkey for your existing account"
+      : "Create your Passkey to finish onboarding";
+    ui.inviteInfoTile.appendChild(el("div", { className: "kv-label", text: inv.is_recovery ? "Account Recovery" : "Invited Account" }));
+    ui.inviteInfoTile.appendChild(el("div", { className: "kv-value", text: `${inv.display_name} (${inv.role})` }));
+    ui.inviteInfoTile.appendChild(el("div", { className: "muted", style: "font-size:12px;", text: inv.email }));
+    ui.inviteCreatePasskeyBtn.disabled = false;
+  } catch (err) {
+    showAuthError(ui.inviteErrorBox, err.message || "Invite link is invalid or expired.");
+  }
+}
+
+async function handleInviteCreatePasskey() {
+  if (!state.inviteToken) return;
+  showAuthError(ui.inviteErrorBox, null);
+  if (!window.PublicKeyCredential || !navigator.credentials) {
+    showAuthError(ui.inviteErrorBox, "This browser does not support Passkeys (WebAuthn).");
+    return;
+  }
+  ui.inviteCreatePasskeyBtn.disabled = true;
+  ui.inviteCreatePasskeyBtn.textContent = "Creating Passkey…";
+  try {
+    const optResp = await apiFetch(
+      `/auth/invite/${encodeURIComponent(state.inviteToken)}/register/options`,
+      { method: "POST", body: {}, skipAuthPrompt: true }
+    );
+    const opts = optResp.options;
+    const cred = await navigator.credentials.create({ publicKey: toCreationOptions(opts) });
+    if (!cred) throw new Error("Passkey creation cancelled.");
+
+    const deviceName = ui.inviteDeviceName.value.trim() || "Passkey";
+    const verifyResp = await apiFetch(
+      `/auth/invite/${encodeURIComponent(state.inviteToken)}/register/verify`,
+      {
+        method: "POST",
+        body: {
+          challenge: opts.challenge,
+          device_name: deviceName,
+          credential: serializeRegistrationCredential(cred),
+        },
+        skipAuthPrompt: true,
+      }
+    );
+    setToken("");
+    state.inviteToken = null;
+    history.replaceState(null, "", window.location.pathname);
+    state.user = verifyResp.user;
+    state.sessionId = verifyResp.session_id || null;
+    closeAuthOverlay();
+    await fetchAuthMe();
+    toast(`Passkey created! Welcome, ${state.user.display_name}.`, "ok");
+    await refreshAll();
+  } catch (err) {
+    showAuthError(ui.inviteErrorBox, err.message || "Could not create Passkey.");
+  } finally {
+    ui.inviteCreatePasskeyBtn.disabled = false;
+    ui.inviteCreatePasskeyBtn.textContent = "Create Your Passkey";
+  }
+}
 
 function openTokenModal(hintText = null) {
-  if (hintText) {
-    ui.tokenModalHint.textContent = hintText;
-  } else {
-    ui.tokenModalHint.textContent =
-      "Enter your Atrium API Bearer token. Stored locally in your browser (atrium_token).";
+  if (!hasAuth()) {
+    openAuthOverlay(hintText);
+    return;
   }
+  if (hintText) ui.tokenModalHint.textContent = hintText;
   ui.tokenInput.value = getToken();
+  ui.createdTokenSecretBox.hidden = true;
+  ui.adminInviteLinkBox.hidden = true;
   ui.tokenModal.hidden = false;
-  setTimeout(() => ui.tokenInput.focus(), 20);
+  loadAccountModalData();
 }
 
 function closeTokenModal() {
   ui.tokenModal.hidden = true;
 }
 
-async function saveTokenAndRefresh() {
-  setToken(ui.tokenInput.value);
-  closeTokenModal();
-  if (!getToken()) {
-    toast("Token cleared.", "warn");
+async function loadAccountModalData() {
+  await fetchAuthMe();
+  clearEl(ui.accountProfileTile);
+  if (state.user) {
+    ui.accountProfileTile.appendChild(el("div", { className: "kv-label", text: `${state.user.role.toUpperCase()} · ${state.user.auth_method}` }));
+    ui.accountProfileTile.appendChild(el("div", { className: "kv-value", text: `${state.user.display_name} (${state.user.slug})` }));
+    ui.accountProfileTile.appendChild(el("div", { className: "muted", style: "font-size:12px;", text: state.user.email }));
+  }
+
+  try {
+    const [pkResp, tokResp, sesResp] = await Promise.all([
+      apiFetch("/v1/account/passkeys"),
+      apiFetch("/v1/account/tokens"),
+      apiFetch("/v1/account/sessions"),
+    ]);
+    renderPasskeys(pkResp.passkeys || []);
+    renderUserTokens(tokResp.tokens || []);
+    renderSessions(sesResp.sessions || [], sesResp.current_session_id);
+  } catch (err) {
+    toast(`Could not load account details: ${err.message}`, "err");
+  }
+
+  const isAdmin = Boolean(state.user && state.user.role === "admin");
+  ui.adminSection.hidden = !isAdmin;
+  if (isAdmin) {
+    try {
+      const usersResp = await apiFetch("/v1/admin/users");
+      renderAdminUsers(usersResp.users || []);
+    } catch {
+      // Ignore if token lacks admin scope
+    }
+  }
+}
+
+function renderPasskeys(passkeys) {
+  clearEl(ui.accountPasskeysList);
+  if (!passkeys.length) {
+    ui.accountPasskeysList.appendChild(el("div", { className: "muted", style: "font-size:12px;", text: "No passkeys enrolled yet. Click + Add Device to enroll one." }));
     return;
   }
-  toast("Token saved.", "ok");
+  for (const pk of passkeys) {
+    ui.accountPasskeysList.appendChild(
+      el(
+        "div",
+        { className: "sr-row" },
+        el(
+          "div",
+          { className: "sr-row-main" },
+          el("div", { className: "sr-row-title", text: pk.device_name || "Passkey" }),
+          el("div", { className: "sr-row-meta", text: `Added ${relativeTime(pk.created_at)} · Last used ${pk.last_used_at ? relativeTime(pk.last_used_at) : "never"}` })
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-ghost btn-sm",
+            text: "Remove",
+            onClick: async () => {
+              try {
+                await apiFetch(`/v1/account/passkeys/${encodeURIComponent(pk.id)}`, { method: "DELETE" });
+                toast("Passkey removed.", "ok");
+                loadAccountModalData();
+              } catch (err) {
+                toast(err.message, "err");
+              }
+            },
+          }
+        )
+      )
+    );
+  }
+}
+
+async function handleAddPasskey() {
+  if (!window.PublicKeyCredential || !navigator.credentials) {
+    toast("This browser does not support Passkeys.", "err");
+    return;
+  }
+  ui.addPasskeyBtn.disabled = true;
+  try {
+    const optResp = await apiFetch("/v1/account/passkeys/options", { method: "POST", body: {} });
+    const opts = optResp.options;
+    const cred = await navigator.credentials.create({ publicKey: toCreationOptions(opts) });
+    if (!cred) return;
+    await apiFetch("/v1/account/passkeys/verify", {
+      method: "POST",
+      body: {
+        challenge: opts.challenge,
+        device_name: navigator.platform || "New Device",
+        credential: serializeRegistrationCredential(cred),
+      },
+    });
+    toast("New passkey added.", "ok");
+    await loadAccountModalData();
+  } catch (err) {
+    toast(`Add passkey failed: ${err.message}`, "err");
+  } finally {
+    ui.addPasskeyBtn.disabled = false;
+  }
+}
+
+function renderUserTokens(tokens) {
+  clearEl(ui.accountTokensList);
+  if (!tokens.length) {
+    ui.accountTokensList.appendChild(el("div", { className: "muted", style: "font-size:12px;", text: "No personal API/MCP tokens yet." }));
+    return;
+  }
+  for (const t of tokens) {
+    const revoked = Boolean(t.revoked_at);
+    ui.accountTokensList.appendChild(
+      el(
+        "div",
+        { className: "sr-row" },
+        el(
+          "div",
+          { className: "sr-row-main" },
+          el("div", { className: "sr-row-title", text: `${t.name} (${t.token_prefix})` }),
+          el(
+            "div",
+            { className: "sr-row-meta" },
+            el("span", { text: (t.scopes || []).join(", ") }),
+            revoked ? el("span", { className: "badge badge-err", text: "Revoked" }) : null
+          )
+        ),
+        revoked
+          ? null
+          : el("button", {
+              type: "button",
+              className: "btn btn-ghost btn-sm",
+              text: "Revoke",
+              onClick: async () => {
+                try {
+                  await apiFetch(`/v1/account/tokens/${encodeURIComponent(t.id)}`, { method: "DELETE" });
+                  toast(`Revoked ${t.name}.`, "ok");
+                  loadAccountModalData();
+                } catch (err) {
+                  toast(err.message, "err");
+                }
+              },
+            })
+      )
+    );
+  }
+}
+
+async function handleCreatePat() {
+  const name = ui.newTokenNameInput.value.trim();
+  if (!name) {
+    toast("Enter a token name first.", "warn");
+    return;
+  }
+  const scopes = [...document.querySelectorAll(".pat-scope:checked")].map((c) => c.value);
+  try {
+    const resp = await apiFetch("/v1/account/tokens", {
+      method: "POST",
+      body: { name, scopes },
+    });
+    ui.newTokenNameInput.value = "";
+    clearEl(ui.createdTokenSecretBox);
+    ui.createdTokenSecretBox.appendChild(el("strong", { text: "Copy now (shown once):" }));
+    ui.createdTokenSecretBox.appendChild(el("span", { text: resp.secret }));
+    ui.createdTokenSecretBox.hidden = false;
+    await loadAccountModalData();
+    toast("Scoped token created.", "ok");
+  } catch (err) {
+    toast(`Token creation failed: ${err.message}`, "err");
+  }
+}
+
+function renderSessions(sessions, currentSessionId) {
+  clearEl(ui.accountSessionsList);
+  if (!sessions.length) {
+    ui.accountSessionsList.appendChild(el("div", { className: "muted", style: "font-size:12px;", text: "No active browser sessions." }));
+    return;
+  }
+  for (const s of sessions) {
+    const isCurrent = s.id === currentSessionId;
+    ui.accountSessionsList.appendChild(
+      el(
+        "div",
+        { className: "sr-row" },
+        el(
+          "div",
+          { className: "sr-row-main" },
+          el("div", { className: "sr-row-title", text: (s.user_agent || "Browser session").slice(0, 64) }),
+          el("div", { className: "sr-row-meta", text: `Last seen ${relativeTime(s.last_seen_at)}${isCurrent ? " · This device" : ""}` })
+        ),
+        isCurrent
+          ? null
+          : el("button", {
+              type: "button",
+              className: "btn btn-ghost btn-sm",
+              text: "Revoke",
+              onClick: async () => {
+                try {
+                  await apiFetch(`/v1/account/sessions/${encodeURIComponent(s.id)}`, { method: "DELETE" });
+                  toast("Session revoked.", "ok");
+                  loadAccountModalData();
+                } catch (err) {
+                  toast(err.message, "err");
+                }
+              },
+            })
+      )
+    );
+  }
+}
+
+function renderAdminUsers(users) {
+  clearEl(ui.adminUsersList);
+  for (const u of users) {
+    ui.adminUsersList.appendChild(
+      el(
+        "div",
+        { className: "sr-row" },
+        el(
+          "div",
+          { className: "sr-row-main" },
+          el("div", { className: "sr-row-title", text: `${u.display_name} (${u.role})` }),
+          el("div", { className: "sr-row-meta", text: `${u.email} · ${u.passkey_count} passkey${u.passkey_count === 1 ? "" : "s"}${u.active ? "" : " · DISABLED"}` })
+        ),
+        el(
+          "div",
+          { className: "sr-row-actions" },
+          el("button", {
+            type: "button",
+            className: "btn btn-ghost btn-sm",
+            text: "Recovery Link",
+            onClick: () => handleAdminCreateInvite({ email: u.email, target_user_id: u.id }),
+          }),
+          state.user && u.id === state.user.user_id
+            ? null
+            : el("button", {
+                type: "button",
+                className: "btn btn-ghost btn-sm",
+                text: u.active ? "Disable" : "Enable",
+                onClick: async () => {
+                  try {
+                    const action = u.active ? "disable" : "enable";
+                    await apiFetch(`/v1/admin/users/${encodeURIComponent(u.id)}/${action}`, { method: "POST" });
+                    toast(`User ${action}d.`, "ok");
+                    loadAccountModalData();
+                  } catch (err) {
+                    toast(err.message, "err");
+                  }
+                },
+              })
+        )
+      )
+    );
+  }
+}
+
+async function handleAdminCreateInvite(override = null) {
+  const payload = override || {
+    email: ui.adminInviteEmail.value.trim(),
+    display_name: ui.adminInviteName.value.trim(),
+    role: "member",
+  };
+  if (!payload.email) {
+    toast("Enter an email address to invite.", "warn");
+    return;
+  }
+  try {
+    const resp = await apiFetch("/v1/admin/invites", { method: "POST", body: payload });
+    const fullUrl = `${window.location.origin}${resp.invite_path}`;
+    ui.adminInviteEmail.value = "";
+    ui.adminInviteName.value = "";
+    clearEl(ui.adminInviteLinkBox);
+    ui.adminInviteLinkBox.appendChild(el("strong", { text: "Single-use 15m invite link:" }));
+    ui.adminInviteLinkBox.appendChild(el("span", { text: fullUrl }));
+    ui.adminInviteLinkBox.hidden = false;
+    toast("Invite link created.", "ok");
+  } catch (err) {
+    toast(`Invite failed: ${err.message}`, "err");
+  }
+}
+
+async function saveTokenAndRefresh(rawValue = null) {
+  const nextVal = rawValue !== null ? rawValue : ui.tokenInput.value;
+  setToken(nextVal);
+  closeTokenModal();
+  if (!getToken()) {
+    toast("Local token cleared.", "warn");
+    return;
+  }
+  await fetchAuthMe();
+  if (!state.user) {
+    setToken("");
+    openAuthOverlay("Invalid Bearer token (401). Please try again.");
+    return;
+  }
+  closeAuthOverlay();
+  toast("Signed in with API token.", "ok");
   await refreshAll();
 }
 
-function clearTokenAndSignOut() {
+async function clearTokenAndSignOut() {
+  try {
+    await apiFetch("/auth/logout", { method: "POST", skipAuthPrompt: true });
+  } catch {
+    // Ignore logout error
+  }
   setToken("");
   ui.tokenInput.value = "";
+  state.user = null;
+  state.sessionId = null;
+  state.tailscaleAuth = false;
+  state.tailscaleUser = null;
   state.mail.loaded = false;
   state.jobs.loaded = false;
   state.activity.loaded = false;
@@ -292,15 +835,16 @@ function clearTokenAndSignOut() {
   clearEl(ui.convList);
   clearEl(ui.chatMessages);
   ui.activityBadge.hidden = true;
+  updateHeaderAccountButton();
   closeTokenModal();
-  toast("Signed out. Local token cleared.", "warn");
+  openAuthOverlay("Signed out.");
   checkHealth();
 }
 
 // ---------- Health & System Status Modal ----------
 
 function hasAuth() {
-  return Boolean(getToken() || state.tailscaleAuth);
+  return Boolean(state.user || getToken() || state.tailscaleAuth);
 }
 
 async function checkHealth() {
@@ -1755,7 +2299,7 @@ async function refreshAll() {
 }
 
 function bindEvents() {
-  setUnauthorizedHandler((msg) => openTokenModal(msg));
+  setUnauthorizedHandler((msg) => openAuthOverlay(msg));
 
   for (const btn of document.querySelectorAll(".nav-item[data-tab]")) {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -1764,8 +2308,23 @@ function bindEvents() {
   ui.themeBtn.addEventListener("click", cycleTheme);
   ui.tokenBtn.addEventListener("click", () => openTokenModal());
   ui.tokenModalClose.addEventListener("click", closeTokenModal);
-  ui.tokenSaveBtn.addEventListener("click", saveTokenAndRefresh);
+  ui.accountDoneBtn.addEventListener("click", closeTokenModal);
+  ui.tokenSaveBtn.addEventListener("click", () => saveTokenAndRefresh());
   ui.tokenClearBtn.addEventListener("click", clearTokenAndSignOut);
+  ui.addPasskeyBtn.addEventListener("click", handleAddPasskey);
+  ui.createPatBtn.addEventListener("click", handleCreatePat);
+  ui.adminCreateInviteBtn.addEventListener("click", () => handleAdminCreateInvite());
+  ui.passkeyLoginBtn.addEventListener("click", handlePasskeyLogin);
+  ui.toggleLegacyTokenBtn.addEventListener("click", () => {
+    ui.legacyTokenBox.hidden = !ui.legacyTokenBox.hidden;
+  });
+  ui.loginTokenSaveBtn.addEventListener("click", () => saveTokenAndRefresh(ui.loginTokenInput.value));
+  ui.inviteCreatePasskeyBtn.addEventListener("click", handleInviteCreatePasskey);
+  ui.inviteCancelBtn.addEventListener("click", () => {
+    state.inviteToken = null;
+    history.replaceState(null, "", window.location.pathname);
+    openAuthOverlay();
+  });
   ui.tokenInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") saveTokenAndRefresh();
   });
@@ -1864,14 +2423,21 @@ async function init() {
   bindEvents();
   startNewChat();
   registerServiceWorker();
-  await checkHealth();
 
-  if (!hasAuth()) {
-    renderInboxEmpty("Connect to Atrium", "Enter your Bearer token to view your Inbox, Jobs, Activity, and Chat.");
-    openTokenModal("Welcome to Atrium. Enter your Bearer token to get started.");
+  const inviteToken = getInviteTokenFromHash();
+  await checkHealth();
+  if (inviteToken) {
+    await openInviteOnboarding(inviteToken);
     return;
   }
 
+  await fetchAuthMe();
+  if (!hasAuth()) {
+    openAuthOverlay();
+    return;
+  }
+
+  closeAuthOverlay();
   await Promise.all([loadInbox(), refreshPendingBadge()]);
 }
 

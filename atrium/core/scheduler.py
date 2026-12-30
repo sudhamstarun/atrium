@@ -10,6 +10,7 @@ from typing import Any
 
 from atrium.config import Settings
 from atrium.core.approvals import record_audit
+from atrium.core.auth import ADMIN_USER_ID, get_current_principal
 from atrium.core.db import Database, new_id, utc_now_iso
 from atrium.core.llm import LLMClient, Priority, StreamResult
 from atrium.core.registry import JobDef, ModuleRegistry
@@ -179,11 +180,14 @@ class Scheduler:
         *,
         payload: dict[str, Any] | None = None,
         priority: Priority = Priority.LOW,
+        user_id: str | None = None,
     ) -> str:
         """Persist a queued job row and schedule execution with single-flight overlap guard."""
         if job_def.full_name in self._running_jobs:
             raise JobAlreadyRunningError(f"Job '{job_def.full_name}' is already running.")
 
+        principal = get_current_principal()
+        owner_id = user_id or (principal.user_id if principal is not None else ADMIN_USER_ID)
         self._running_jobs.add(job_def.full_name)
         job_id = new_id()
         now = utc_now_iso()
@@ -193,17 +197,17 @@ class Scheduler:
         try:
             await self.db.execute(
                 """
-                INSERT INTO jobs (id, module, name, status, priority, payload_json, created_at)
-                VALUES (?, ?, ?, 'queued', ?, ?, ?)
+                INSERT INTO jobs (id, user_id, module, name, status, priority, payload_json, created_at)
+                VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)
                 """,
-                (job_id, job_def.module, job_def.name, priority_label, json.dumps(job_payload), now),
+                (job_id, owner_id, job_def.module, job_def.name, priority_label, json.dumps(job_payload), now),
             )
         except BaseException:
             self._running_jobs.discard(job_def.full_name)
             raise
 
         task = asyncio.create_task(
-            self._execute_job(job_id, job_def, job_payload),
+            self._execute_job(job_id, job_def, job_payload, owner_id=owner_id),
             name=f"atrium-job:{job_def.full_name}:{job_id[:8]}",
         )
         self._job_tasks.add(task)
@@ -215,6 +219,8 @@ class Scheduler:
         job_id: str,
         job_def: JobDef,
         payload: dict[str, Any],
+        *,
+        owner_id: str = ADMIN_USER_ID,
     ) -> None:
         try:
             started_at = utc_now_iso()
@@ -242,6 +248,7 @@ class Scheduler:
             )
             await record_audit(
                 self.db,
+                user_id=owner_id,
                 actor=f"scheduler:{job_id}",
                 module=job_def.module,
                 action="job.succeeded",
@@ -264,6 +271,7 @@ class Scheduler:
             )
             await record_audit(
                 self.db,
+                user_id=owner_id,
                 actor=f"scheduler:{job_id}",
                 module=job_def.module,
                 action="job.failed",
@@ -275,13 +283,25 @@ class Scheduler:
         finally:
             self._running_jobs.discard(job_def.full_name)
 
-    async def get_job_run(self, job_id: str) -> dict[str, Any] | None:
-        row = await self.db.fetchone("SELECT * FROM jobs WHERE id = ?", (job_id,))
+    async def get_job_run(self, job_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:
+        if user_id is not None:
+            row = await self.db.fetchone(
+                "SELECT * FROM jobs WHERE id = ? AND user_id = ?",
+                (job_id, user_id),
+            )
+        else:
+            row = await self.db.fetchone("SELECT * FROM jobs WHERE id = ?", (job_id,))
         return _deserialize_job_row(row) if row is not None else None
 
-    async def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
-        rows = await self.db.fetchall(
-            "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
-            (limit,),
-        )
+    async def list_jobs(self, limit: int = 50, *, user_id: str | None = None) -> list[dict[str, Any]]:
+        if user_id is not None:
+            rows = await self.db.fetchall(
+                "SELECT * FROM jobs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+                (user_id, limit),
+            )
+        else:
+            rows = await self.db.fetchall(
+                "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            )
         return [_deserialize_job_row(row) for row in rows]

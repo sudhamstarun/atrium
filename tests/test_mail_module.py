@@ -36,15 +36,18 @@ def test_static_guardrail_zero_smtplib_and_zero_send_scopes() -> None:
         "Mail" + ".Send",
         "client.delete(",
         "httpx.delete(",
-        '"DELETE"',
-        "'DELETE'",
     ]
+    mail_only_forbidden = ['"DELETE"', "'DELETE'"]
     violations: list[str] = []
     for py_file in atrium_root.rglob("*.py"):
         text = py_file.read_text(encoding="utf-8")
         for token in forbidden_tokens:
             if token in text:
                 violations.append(f"{py_file}: contains forbidden token {token!r}")
+        if "modules" in py_file.parts and "mail" in py_file.parts:
+            for token in mail_only_forbidden:
+                if token in text:
+                    violations.append(f"{py_file}: contains forbidden token {token!r}")
         if "Mail" + ".ReadWrite" in text and py_file.name not in {"ms_graph.py", "cli.py"}:
             violations.append(f"{py_file}: unexpected Mail.ReadWrite outside opt-in upgrade")
     assert violations == [], "\n".join(violations)

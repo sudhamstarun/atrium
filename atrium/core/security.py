@@ -1,4 +1,4 @@
-"""Private auth middleware and secret management helpers (1Password + legacy Keychain)."""
+"""Authentication middleware (Bearer PATs, HttpOnly sessions + CSRF, legacy bootstrap & Tailscale)."""
 
 from __future__ import annotations
 
@@ -12,9 +12,24 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from atrium.core.auth import (
+    ALL_ADMIN_SCOPES,
+    DEFAULT_MEMBER_SCOPES,
+    AuthPrincipal,
+    current_principal,
+    get_admin_bootstrap_principal,
+    get_user_by_email,
+    lookup_session,
+    lookup_user_token,
+    parse_origins,
+    principal_from_user_row,
+)
 from atrium.core.secrets import SecretStore, SecretStoreError
 
 logger = logging.getLogger(__name__)
+
+_LOOPBACK_CLIENTS = {"127.0.0.1", "::1", "localhost"}
+_MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
 def generate_token(nbytes: int = 32) -> str:
@@ -49,7 +64,7 @@ def load_secret(
 
 
 async def load_api_token(secret_store: SecretStore, settings) -> str | None:
-    """Resolve the Atrium Bearer token via the configured SecretStore, with env fallback."""
+    """Resolve the Atrium bootstrap Bearer token via SecretStore, with env fallback."""
     op_ref = getattr(settings, "op_api_token_ref", "op://Atrium/Atrium API/token")
     try:
         token = await secret_store.get(op_ref)
@@ -71,7 +86,7 @@ async def store_api_token(
     item_title: str = "Atrium API",
     field: str = "token",
 ) -> str:
-    """Persist the Atrium Bearer token in the configured SecretStore and return its op:// ref."""
+    """Persist the Atrium bootstrap Bearer token in SecretStore and return its op:// ref."""
     return await secret_store.put(item_title, field, token, category="API Credential")
 
 
@@ -88,16 +103,13 @@ def extract_bearer_token(request: Request) -> str | None:
 
 
 def is_bearer_token_valid(request: Request, expected_token: str | None) -> bool:
-    """Constant-time validation of the request's Bearer token."""
+    """Constant-time validation of the request's Bearer token against the bootstrap token."""
     if not expected_token:
         return False
     provided = extract_bearer_token(request)
     if not provided:
         return False
     return secrets.compare_digest(provided, expected_token)
-
-
-_LOOPBACK_CLIENTS = {"127.0.0.1", "::1", "localhost"}
 
 
 def parse_allowed_logins(raw: str | Sequence[str] | None) -> tuple[str, ...]:
@@ -113,14 +125,7 @@ def extract_tailscale_login(
     enabled: bool,
     allowed_logins: tuple[str, ...],
 ) -> str | None:
-    """Validate `Tailscale-User-Login` injected by local `tailscale serve` over loopback.
-
-    Strictly returns None when:
-    - Tailscale auth is disabled or allowlist is empty (fail closed),
-    - the peer address is not loopback,
-    - the client sent an explicit `Authorization` header (never bypass a bad token), or
-    - the login header does not match an explicit allowlisted identity.
-    """
+    """Validate `Tailscale-User-Login` injected by local `tailscale serve` over loopback."""
     if not enabled or not allowed_logins:
         return None
     if request.headers.get("authorization"):
@@ -137,13 +142,32 @@ def extract_tailscale_login(
     return None
 
 
-class BearerAuthMiddleware(BaseHTTPMiddleware):
-    """Protects all configured prefixes (default: `/v1`, `/mcp`) with Bearer token auth.
+def _check_csrf(request: Request, allowed_origins: list[str]) -> str | None:
+    """Return an error detail string if a mutating cookie request fails CSRF checks."""
+    if request.method.upper() not in _MUTATING_METHODS:
+        return None
+    csrf_hdr = (request.headers.get("x-atrium-csrf") or "").strip()
+    if csrf_hdr != "1":
+        return "CSRF check failed: missing X-Atrium-CSRF: 1 header."
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if origin and allowed_origins and origin not in allowed_origins:
+        return f"CSRF check failed: disallowed Origin {origin!r}."
+    if origin and not allowed_origins:
+        return f"CSRF check failed: Origin {origin!r} not in allowlist."
+    return None
 
-    When explicitly enabled via `tailscale_auth_enabled=True` with a non-empty
-    `tailscale_allowed_logins`, loopback requests carrying a matching `Tailscale-User-Login`
-    header (and no explicit `Authorization` header) may authenticate on `/v1/*` and `/health`.
-    `/mcp` always requires a valid Bearer token.
+
+class AuthMiddleware(BaseHTTPMiddleware):
+    """Multi-user auth, CSRF, and ContextVar tenancy middleware.
+
+    Resolution order:
+    1. Explicit `Authorization: Bearer <token>`:
+       - Hashed `user_tokens` PAT lookup (scoped, expirable, revocable)
+       - Legacy 1Password bootstrap `api_token` (`usr_admin`, full scopes)
+       Never falls back to cookie or Tailscale auth when an explicit Authorization header is invalid.
+    2. `atrium_session` `HttpOnly` cookie (never accepted on `/mcp`):
+       - Enforces CSRF guard (`X-Atrium-CSRF: 1` + `Origin` allowlist) on mutating methods.
+    3. Optional legacy Tailscale allowlist mapped to matching active `users.email` (never on `/mcp`).
     """
 
     def __init__(
@@ -153,7 +177,9 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         protected_prefixes: Sequence[str] | None = None,
         tailscale_auth_enabled: bool = False,
         tailscale_allowed_logins: str | Sequence[str] = "",
-        tailscale_excluded_prefixes: Sequence[str] = ("/mcp",),
+        cookie_excluded_prefixes: Sequence[str] = ("/mcp",),
+        session_cookie_name: str = "atrium_session",
+        webauthn_origins: str | Sequence[str] = "",
     ) -> None:
         super().__init__(app)
         if protected_prefixes is not None:
@@ -165,49 +191,122 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         self.protected_prefixes: tuple[str, ...] = tuple(prefixes)
         self.tailscale_auth_enabled = bool(tailscale_auth_enabled)
         self.tailscale_allowed_logins = parse_allowed_logins(tailscale_allowed_logins)
-        self.tailscale_excluded_prefixes: tuple[str, ...] = tuple(
-            p.rstrip("/") for p in tailscale_excluded_prefixes if p
+        self.cookie_excluded_prefixes: tuple[str, ...] = tuple(
+            p.rstrip("/") for p in cookie_excluded_prefixes if p
+        )
+        self.session_cookie_name = session_cookie_name
+        self.allowed_origins = parse_origins(
+            list(webauthn_origins) if not isinstance(webauthn_origins, str) else webauthn_origins
         )
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        settings = getattr(request.app.state, "settings", None)
         expected_token: str | None = getattr(request.app.state, "api_token", None)
+        db = getattr(request.app.state, "db", None)
         path = request.url.path
+
         is_protected = any(
             path == prefix or path.startswith(f"{prefix}/")
             for prefix in self.protected_prefixes
         )
-        is_tailscale_excluded = any(
+        is_mcp = path == "/mcp" or path.startswith("/mcp/")
+        is_cookie_excluded = any(
             path == prefix or path.startswith(f"{prefix}/")
-            for prefix in self.tailscale_excluded_prefixes
+            for prefix in self.cookie_excluded_prefixes
         )
 
-        auth_method: str | None = None
-        auth_user: str | None = None
+        # Read runtime settings if overridden via app.state.settings
+        cookie_name = getattr(settings, "session_cookie_name", self.session_cookie_name)
+        allowed_origins = (
+            parse_origins(getattr(settings, "webauthn_origins", None))
+            if settings is not None
+            else self.allowed_origins
+        )
+        ts_enabled = (
+            bool(getattr(settings, "tailscale_auth_enabled", False))
+            if settings is not None
+            else self.tailscale_auth_enabled
+        )
+        ts_allowed = (
+            parse_allowed_logins(getattr(settings, "tailscale_allowed_logins", ""))
+            if settings is not None
+            else self.tailscale_allowed_logins
+        )
 
-        if is_bearer_token_valid(request, expected_token):
-            authenticated = True
-            auth_method = "bearer"
-        elif not is_tailscale_excluded:
-            ts_login = extract_tailscale_login(
-                request,
-                enabled=self.tailscale_auth_enabled,
-                allowed_logins=self.tailscale_allowed_logins,
-            )
-            if ts_login:
-                authenticated = True
-                auth_method = "tailscale"
-                auth_user = ts_login
-            else:
-                authenticated = False
-        else:
-            authenticated = False
+        has_auth_header = bool(request.headers.get("authorization"))
+        bearer_token = extract_bearer_token(request)
+        principal: AuthPrincipal | None = None
 
-        request.state.authenticated = authenticated
-        request.state.auth_method = auth_method
-        request.state.auth_user = auth_user
+        if has_auth_header:
+            if bearer_token:
+                if db is not None:
+                    principal = await lookup_user_token(db, bearer_token)
+                if principal is None and expected_token and secrets.compare_digest(bearer_token, expected_token):
+                    if db is not None:
+                        principal = await get_admin_bootstrap_principal(db)
+                    else:
+                        principal = AuthPrincipal(
+                            user_id="usr_admin",
+                            slug="tarun",
+                            email="admin@example.com",
+                            display_name="Tarun",
+                            role="admin",
+                            scopes=ALL_ADMIN_SCOPES,
+                            auth_method="bootstrap_token",
+                            actor="token:bootstrap",
+                        )
+        elif not is_cookie_excluded:
+            raw_cookie = request.cookies.get(cookie_name)
+            if raw_cookie and db is not None:
+                principal = await lookup_session(db, raw_cookie)
+                if principal is not None and (is_protected or path == "/auth/logout"):
+                    csrf_err = _check_csrf(request, allowed_origins)
+                    if csrf_err is not None:
+                        return JSONResponse(status_code=403, content={"detail": csrf_err})
 
-        if is_protected and not authenticated:
-            if not expected_token:
+            if principal is None and ts_enabled and db is not None:
+                ts_login = extract_tailscale_login(
+                    request,
+                    enabled=ts_enabled,
+                    allowed_logins=ts_allowed,
+                )
+                if ts_login:
+                    user_row = await get_user_by_email(db, ts_login)
+                    if user_row is not None and user_row["active"]:
+                        scopes = ALL_ADMIN_SCOPES if user_row["role"] == "admin" else DEFAULT_MEMBER_SCOPES
+                        principal = principal_from_user_row(
+                            user_row,
+                            scopes=scopes,
+                            auth_method="tailscale",
+                            actor=f"tailscale:{user_row['slug']}",
+                        )
+                    else:
+                        # Single-user legacy Tailscale fallback when login is a non-email handle (e.g. @github)
+                        # mapped strictly to usr_admin if it is the configured admin allowlist.
+                        admin_row = await get_user_by_email(
+                            db,
+                            getattr(settings, "admin_email", "admin@example.com"),
+                        )
+                        if admin_row is not None and admin_row["active"] and admin_row["role"] == "admin":
+                            principal = principal_from_user_row(
+                                admin_row,
+                                scopes=ALL_ADMIN_SCOPES,
+                                auth_method="tailscale",
+                                actor=f"tailscale:{ts_login}",
+                            )
+
+        if is_protected and principal is None:
+            if not expected_token and not has_auth_header and not request.cookies.get(cookie_name):
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": (
+                            "Atrium API token is not configured. Run `atrium token` (1Password) "
+                            "or set ATRIUM_API_TOKEN with ATRIUM_SECRETS_BACKEND=env for testing."
+                        )
+                    },
+                )
+            if has_auth_header and not expected_token and bearer_token:
                 return JSONResponse(
                     status_code=503,
                     content={
@@ -219,8 +318,27 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
                 )
             return JSONResponse(
                 status_code=401,
-                content={"detail": "Invalid or missing Bearer token."},
+                content={"detail": "Authentication required (Passkey session or valid Bearer token)."},
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
-        return await call_next(request)
+        if is_mcp and principal is not None and not principal.has_scope("mcp"):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Token lacks required scope: 'mcp'."},
+            )
+
+        request.state.principal = principal
+        request.state.authenticated = principal is not None
+        request.state.auth_method = principal.auth_method if principal else None
+        request.state.auth_user = principal.email if principal else None
+
+        ctx_token = current_principal.set(principal)
+        try:
+            return await call_next(request)
+        finally:
+            current_principal.reset(ctx_token)
+
+
+# Backwards-compatible alias for existing imports/tests.
+BearerAuthMiddleware = AuthMiddleware

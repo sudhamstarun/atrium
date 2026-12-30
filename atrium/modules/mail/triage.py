@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from atrium.core.auth import ADMIN_USER_ID
 from atrium.core.db import Database, new_id, utc_now_iso
 from atrium.core.scheduler import JobContext
 from atrium.modules.mail.filing import apply_filing_for_item, sweep_expired_otp_items
@@ -128,6 +129,7 @@ async def sync_and_triage_account(
     """Fetch new emails for one account, apply rules/LLM, persist items, and run filing."""
     db: Database = ctx.db
     account_id = account["id"]
+    owner_id = str(account.get("user_id") or ADMIN_USER_ID)
     raw_cursor = account.get("cursor_json") or "{}"
     try:
         cursor = json.loads(raw_cursor) if isinstance(raw_cursor, str) else dict(raw_cursor)
@@ -169,6 +171,7 @@ async def sync_and_triage_account(
 
         matched_rule = await match_rule(
             db,
+            user_id=owner_id,
             sender_email=sender_email,
             sender_domain=sender_domain,
             subject=msg.subject,
@@ -195,15 +198,16 @@ async def sync_and_triage_account(
         await db.execute(
             """
             INSERT INTO mail_items (
-                id, account_id, external_id, internet_msg_id, sender, sender_email, sender_domain,
+                id, user_id, account_id, external_id, internet_msg_id, sender, sender_email, sender_domain,
                 is_bulk, unsubscribe_url, subject, received_at, snippet, category, confidence,
                 urgency, summary, action_hint, dismissed, rule_id, filing_status,
                 uidvalidity, model_used, raw_llm_json, triaged_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'pending', ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'pending', ?, ?, ?, ?)
             """,
             (
                 item_id,
+                owner_id,
                 account_id,
                 msg.external_id,
                 msg.internet_msg_id,

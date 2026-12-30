@@ -13,13 +13,14 @@ from atrium.core.approvals import (
     decide_approval,
     list_approvals,
 )
+from atrium.core.auth import require_principal
 
 router = APIRouter(prefix="/v1/approvals", tags=["approvals"])
 
 
 class ApprovalDecisionRequest(BaseModel):
     note: str | None = None
-    decided_by: str = "api"
+    decided_by: str | None = None
 
 
 @router.get("")
@@ -28,8 +29,9 @@ async def get_approvals(
     status: ApprovalStatus | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
+    principal = require_principal()
     db = request.app.state.db
-    items = await list_approvals(db, status=status, limit=limit)
+    items = await list_approvals(db, status=status, user_id=principal.user_id, limit=limit)
     return {"approvals": items}
 
 
@@ -39,6 +41,7 @@ async def approve_item(
     approval_id: str,
     body: ApprovalDecisionRequest | None = None,
 ) -> dict[str, Any]:
+    principal = require_principal()
     db = request.app.state.db
     req = body or ApprovalDecisionRequest()
     try:
@@ -46,8 +49,9 @@ async def approve_item(
             db,
             approval_id,
             decision="approved",
-            decided_by=req.decided_by,
+            decided_by=req.decided_by or principal.actor,
             note=req.note,
+            user_id=principal.user_id,
         )
     except ApprovalConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -62,6 +66,7 @@ async def reject_item(
     approval_id: str,
     body: ApprovalDecisionRequest | None = None,
 ) -> dict[str, Any]:
+    principal = require_principal()
     db = request.app.state.db
     req = body or ApprovalDecisionRequest()
     try:
@@ -69,8 +74,9 @@ async def reject_item(
             db,
             approval_id,
             decision="rejected",
-            decided_by=req.decided_by,
+            decided_by=req.decided_by or principal.actor,
             note=req.note,
+            user_id=principal.user_id,
         )
     except ApprovalConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

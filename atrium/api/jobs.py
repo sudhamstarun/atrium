@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
+from atrium.core.auth import require_principal
 from atrium.core.scheduler import JobAlreadyRunningError, Scheduler
 
 router = APIRouter(prefix="/v1/jobs", tags=["jobs"])
@@ -27,15 +28,23 @@ async def list_job_runs(
     request: Request,
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
+    principal = require_principal()
     scheduler: Scheduler = request.app.state.scheduler
-    runs = await scheduler.list_jobs(limit=limit)
+    runs = await scheduler.list_jobs(
+        limit=limit,
+        user_id=None if principal.is_admin else principal.user_id,
+    )
     return {"runs": runs}
 
 
 @router.get("/runs/{job_id}")
 async def get_job_run(request: Request, job_id: str) -> dict[str, Any]:
+    principal = require_principal()
     scheduler: Scheduler = request.app.state.scheduler
-    run = await scheduler.get_job_run(job_id)
+    run = await scheduler.get_job_run(
+        job_id,
+        user_id=None if principal.is_admin else principal.user_id,
+    )
     if run is None:
         raise HTTPException(status_code=404, detail=f"Job run {job_id!r} not found.")
     return {"run": run}
@@ -47,6 +56,7 @@ async def trigger_job(
     full_name: str,
     body: RunJobRequest | None = None,
 ) -> dict[str, Any]:
+    principal = require_principal()
     scheduler: Scheduler = request.app.state.scheduler
     job_def = scheduler.get_job_def(full_name)
     if job_def is None:
@@ -54,7 +64,7 @@ async def trigger_job(
 
     payload = body.payload if body is not None else None
     try:
-        job_id = await scheduler.enqueue_job(job_def, payload=payload)
+        job_id = await scheduler.enqueue_job(job_def, payload=payload, user_id=principal.user_id)
     except JobAlreadyRunningError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

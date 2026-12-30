@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from atrium.core.approvals import record_audit
+from atrium.core.auth import require_principal
 
 router = APIRouter(prefix="/v1/conversations", tags=["conversations"])
 
@@ -31,6 +32,7 @@ async def list_conversations(
     request: Request,
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
+    principal = require_principal()
     db = request.app.state.db
     rows = await db.fetchall(
         """
@@ -38,19 +40,24 @@ async def list_conversations(
                COUNT(m.id) AS message_count
         FROM conversations c
         LEFT JOIN messages m ON m.conversation_id = c.id
+        WHERE c.user_id = ?
         GROUP BY c.id
         ORDER BY c.updated_at DESC
         LIMIT ?
         """,
-        (limit,),
+        (principal.user_id, limit),
     )
     return {"conversations": rows}
 
 
 @router.get("/{conversation_id}")
 async def get_conversation(request: Request, conversation_id: str) -> dict[str, Any]:
+    principal = require_principal()
     db = request.app.state.db
-    conv = await db.fetchone("SELECT * FROM conversations WHERE id = ?", (conversation_id,))
+    conv = await db.fetchone(
+        "SELECT * FROM conversations WHERE id = ? AND user_id = ?",
+        (conversation_id, principal.user_id),
+    )
     if conv is None:
         raise HTTPException(status_code=404, detail=f"Conversation {conversation_id!r} not found.")
     rows = await db.fetchall(
@@ -65,14 +72,22 @@ async def get_conversation(request: Request, conversation_id: str) -> dict[str, 
 
 @router.delete("/{conversation_id}")
 async def delete_conversation(request: Request, conversation_id: str) -> dict[str, Any]:
+    principal = require_principal()
     db = request.app.state.db
-    conv = await db.fetchone("SELECT id FROM conversations WHERE id = ?", (conversation_id,))
+    conv = await db.fetchone(
+        "SELECT id FROM conversations WHERE id = ? AND user_id = ?",
+        (conversation_id, principal.user_id),
+    )
     if conv is None:
         raise HTTPException(status_code=404, detail=f"Conversation {conversation_id!r} not found.")
-    await db.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+    await db.execute(
+        "DELETE FROM conversations WHERE id = ? AND user_id = ?",
+        (conversation_id, principal.user_id),
+    )
     await record_audit(
         db,
-        actor="api",
+        user_id=principal.user_id,
+        actor=principal.actor,
         module="chat",
         action="conversation.deleted",
         target_type="conversation",

@@ -75,13 +75,19 @@ export async function apiFetch(path, options = {}) {
 
   const res = await fetch(path, {
     method,
-    headers: finalHeaders,
+    headers: {
+      ...finalHeaders,
+      ...(method.toUpperCase() !== "GET" && method.toUpperCase() !== "HEAD"
+        ? { "X-Atrium-CSRF": "1" }
+        : {}),
+    },
     body: encodedBody,
+    credentials: "same-origin",
     cache: "no-store",
   });
 
   if (res.status === 401 && !skipAuthPrompt && _onUnauthorized) {
-    _onUnauthorized("Token rejected or missing (HTTP 401). Please enter your Atrium Bearer token.");
+    _onUnauthorized("Session expired or missing. Please sign in with your Passkey.");
   }
 
   if (stream) {
@@ -248,4 +254,59 @@ export function escapeHtml(str) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+// ---------- WebAuthn base64url <-> ArrayBuffer helpers ----------
+
+export function b64urlToBuffer(b64url) {
+  const padded = String(b64url).replaceAll("-", "+").replaceAll("_", "/");
+  const padLen = (4 - (padded.length % 4)) % 4;
+  const bin = atob(padded + "=".repeat(padLen));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+export function bufferToB64url(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let bin = "";
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+export function serializeRegistrationCredential(cred) {
+  const out = {
+    id: cred.id,
+    rawId: bufferToB64url(cred.rawId),
+    type: cred.type,
+    response: {
+      clientDataJSON: bufferToB64url(cred.response.clientDataJSON),
+      attestationObject: bufferToB64url(cred.response.attestationObject),
+    },
+  };
+  if (typeof cred.response.getTransports === "function") {
+    out.response.transports = cred.response.getTransports();
+  }
+  return out;
+}
+
+export function serializeAuthenticationCredential(cred) {
+  const response = {
+    clientDataJSON: bufferToB64url(cred.response.clientDataJSON),
+    authenticatorData: bufferToB64url(cred.response.authenticatorData),
+    signature: bufferToB64url(cred.response.signature),
+  };
+  if (cred.response.userHandle) {
+    response.userHandle = bufferToB64url(cred.response.userHandle);
+  }
+  return {
+    id: cred.id,
+    rawId: bufferToB64url(cred.rawId),
+    type: cred.type,
+    response,
+  };
 }

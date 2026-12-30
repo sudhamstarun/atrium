@@ -1565,6 +1565,57 @@ button:disabled {
   background: var(--backdrop);
 }
 
+/* Passkey Sign-In / Invite Onboarding Overlay */
+.auth-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--ctp-base);
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--card-bg);
+  border: 1px solid var(--ctp-surface1);
+  border-radius: 18px;
+  padding: 24px;
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.scope-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.account-secret-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--ctp-green) 12%, var(--card-bg));
+  border: 1px solid color-mix(in srgb, var(--ctp-green) 42%, transparent);
+  color: var(--ctp-text);
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  word-break: break-all;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 /* Compact icon/label helpers */
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;

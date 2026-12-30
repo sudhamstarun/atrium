@@ -15,6 +15,7 @@ dependencies = [
     "python-dotenv>=1.0.1",
     "sse-starlette>=2.1.0",
     "uvicorn[standard]>=0.32.0",
+    "webauthn>=2.5.0",
 ]
 
 [project.scripts]

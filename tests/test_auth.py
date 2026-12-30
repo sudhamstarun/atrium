@@ -77,7 +77,7 @@ async def test_tailscale_identity_auth_allowlist_and_mcp_exclusion(make_client, 
     h = r_health.json()
     assert h["authenticated"] is True
     assert h["auth_method"] == "tailscale"
-    assert h["auth_user"] == "alice@github"
+    assert h["auth_user"] == "admin@example.com"
 
     r_tools = await client.get("/v1/tools", headers=ts_headers)
     assert r_tools.status_code == 200

@@ -9,6 +9,7 @@ from typing import Any
 
 from atrium.config import Settings
 from atrium.core.approvals import record_audit
+from atrium.core.auth import ADMIN_USER_ID
 from atrium.core.db import Database, utc_now_iso
 from atrium.modules.mail.providers.base import FilingAction, FilingResult
 
@@ -271,8 +272,10 @@ async def apply_filing_for_item(
         }
         if new_external_id is not None:
             audit_detail["moved_external_id"] = new_external_id
+        owner_id = str(item.get("user_id") or account.get("user_id") or ADMIN_USER_ID)
         await record_audit(
             db,
+            user_id=owner_id,
             actor="scheduler",
             module="mail",
             action=audit_action,
@@ -294,8 +297,10 @@ async def apply_filing_for_item(
             "UPDATE mail_items SET filing_status = 'error', filing_error = ? WHERE id = ?",
             (err_msg, item["id"]),
         )
+        owner_id = str(item.get("user_id") or account.get("user_id") or ADMIN_USER_ID)
         await record_audit(
             db,
+            user_id=owner_id,
             actor="scheduler",
             module="mail",
             action="mail.filing_error",
@@ -327,15 +332,17 @@ async def sweep_expired_otp_items(
     ref_now = now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
     cutoff = ref_now - timedelta(minutes=settings.mail_otp_expiry_minutes)
 
+    owner_id = str(account.get("user_id") or ADMIN_USER_ID)
     rows = await db.fetchall(
         """
         SELECT * FROM mail_items
         WHERE account_id = ?
+          AND user_id = ?
           AND category = 'security_otp'
           AND filing_status = 'pending_expiry'
         ORDER BY COALESCE(received_at, triaged_at) ASC
         """,
-        (account["id"],),
+        (account["id"], owner_id),
     )
 
     outcomes: list[dict[str, Any]] = []

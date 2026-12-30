@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, FastAPI
 
 from atrium.core.approvals import create_approval, record_audit
+from atrium.core.auth import ADMIN_USER_ID, get_current_principal
 
 if TYPE_CHECKING:
     from atrium.core.db import Database
@@ -221,6 +222,7 @@ class ModuleRegistry:
         actor: str,
         conversation_id: str | None = None,
         call_id: str | None = None,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
         """Central Tool Execution, Audit & Approval Firewall.
 
@@ -228,6 +230,8 @@ class ModuleRegistry:
         - `read_only=False`: does NOT run the handler; queues a `pending` approval instead.
         - `read_only=True`: executes handler and logs `tool.executed` (`ok` or `error`).
         """
+        principal = get_current_principal()
+        owner_id = user_id or (principal.user_id if principal is not None else ADMIN_USER_ID)
         tool_def = self.resolve_tool(tool_name)
         display_name = tool_def.full_name if tool_def else tool_name
         t0 = time.monotonic()
@@ -237,6 +241,7 @@ class ModuleRegistry:
             result: Any = {"error": f"Unknown tool: {tool_name}"}
             await record_audit(
                 db,
+                user_id=owner_id,
                 actor=actor,
                 module=None,
                 action="tool.executed",
@@ -259,6 +264,7 @@ class ModuleRegistry:
             summary = f"Requested write tool {tool_def.full_name} by {actor}"
             approval = await create_approval(
                 db,
+                user_id=owner_id,
                 module=tool_def.module,
                 action=tool_def.full_name,
                 summary=summary,
@@ -269,6 +275,7 @@ class ModuleRegistry:
             duration_ms = int((time.monotonic() - t0) * 1000)
             await record_audit(
                 db,
+                user_id=owner_id,
                 actor=actor,
                 module=tool_def.module,
                 action="tool.approval_required",
@@ -323,6 +330,7 @@ class ModuleRegistry:
 
         await record_audit(
             db,
+            user_id=owner_id,
             actor=actor,
             module=tool_def.module,
             action="tool.executed",

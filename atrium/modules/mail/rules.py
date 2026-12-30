@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
+from atrium.core.auth import ADMIN_USER_ID
 from atrium.core.db import Database, new_id, utc_now_iso
 from atrium.modules.mail.providers.base import extract_https_unsubscribe
 
@@ -34,11 +35,12 @@ def _public_rule(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-async def list_rules(db: Database) -> list[dict[str, Any]]:
+async def list_rules(db: Database, *, user_id: str = ADMIN_USER_ID) -> list[dict[str, Any]]:
     rows = await db.fetchall(
         """
-        SELECT id, match_type, pattern, category, source, enabled, hit_count, created_at
+        SELECT id, user_id, match_type, pattern, category, source, enabled, hit_count, created_at
         FROM mail_rules
+        WHERE user_id = ?
         ORDER BY
             CASE match_type
                 WHEN 'sender_email' THEN 0
@@ -47,7 +49,8 @@ async def list_rules(db: Database) -> list[dict[str, Any]]:
             END,
             hit_count DESC,
             created_at DESC
-        """
+        """,
+        (user_id,),
     )
     return [_public_rule(row) for row in rows]
 
@@ -60,39 +63,49 @@ async def upsert_rule(
     category: RuleCategory,
     source: str = "manual",
     enabled: bool = True,
+    user_id: str = ADMIN_USER_ID,
 ) -> dict[str, Any]:
-    """Create or update a deterministic mail rule keyed on `(match_type, pattern)`."""
+    """Create or update a deterministic mail rule keyed on `(user_id, match_type, pattern)`."""
     norm = normalize_pattern(match_type, pattern)
     existing = await db.fetchone(
-        "SELECT id FROM mail_rules WHERE match_type = ? AND pattern = ?",
-        (match_type, norm),
+        "SELECT id FROM mail_rules WHERE user_id = ? AND match_type = ? AND pattern = ?",
+        (user_id, match_type, norm),
     )
     if existing is not None:
         await db.execute(
             """
             UPDATE mail_rules
             SET category = ?, source = ?, enabled = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
-            (category, source, 1 if enabled else 0, existing["id"]),
+            (category, source, 1 if enabled else 0, existing["id"], user_id),
         )
-        row = await db.fetchone("SELECT * FROM mail_rules WHERE id = ?", (existing["id"],))
+        row = await db.fetchone(
+            "SELECT * FROM mail_rules WHERE id = ? AND user_id = ?",
+            (existing["id"], user_id),
+        )
     else:
         rule_id = new_id()
         await db.execute(
             """
-            INSERT INTO mail_rules (id, match_type, pattern, category, source, enabled, hit_count, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            INSERT INTO mail_rules (id, user_id, match_type, pattern, category, source, enabled, hit_count, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
             """,
-            (rule_id, match_type, norm, category, source, 1 if enabled else 0, utc_now_iso()),
+            (rule_id, user_id, match_type, norm, category, source, 1 if enabled else 0, utc_now_iso()),
         )
-        row = await db.fetchone("SELECT * FROM mail_rules WHERE id = ?", (rule_id,))
+        row = await db.fetchone(
+            "SELECT * FROM mail_rules WHERE id = ? AND user_id = ?",
+            (rule_id, user_id),
+        )
     assert row is not None
     return _public_rule(row)
 
 
-async def delete_rule(db: Database, rule_id: str) -> bool:
-    cursor = await db.execute("DELETE FROM mail_rules WHERE id = ?", (rule_id,))
+async def delete_rule(db: Database, rule_id: str, *, user_id: str = ADMIN_USER_ID) -> bool:
+    cursor = await db.execute(
+        "DELETE FROM mail_rules WHERE id = ? AND user_id = ?",
+        (rule_id, user_id),
+    )
     return (cursor.rowcount or 0) > 0
 
 
@@ -102,14 +115,16 @@ async def match_rule(
     sender_email: str | None,
     sender_domain: str | None,
     subject: str,
+    user_id: str = ADMIN_USER_ID,
 ) -> dict[str, Any] | None:
-    """Match an incoming message against enabled rules before invoking the LLM.
+    """Match an incoming message against enabled rules for `user_id` before invoking the LLM.
 
     Strict precedence: `sender_email` > `sender_domain` > `subject_contains`.
     Increments `hit_count` when a rule matches.
     """
     rows = await db.fetchall(
-        "SELECT * FROM mail_rules WHERE enabled = 1"
+        "SELECT * FROM mail_rules WHERE user_id = ? AND enabled = 1",
+        (user_id,),
     )
     if not rows:
         return None
@@ -161,14 +176,15 @@ async def list_noisy_senders(
     *,
     category: str | None = "noise",
     limit: int = 30,
+    user_id: str = ADMIN_USER_ID,
 ) -> list[dict[str, Any]]:
-    """Aggregate frequent senders with safe `https://` unsubscribe URLs and rule status."""
-    clauses: list[str] = []
-    params: list[Any] = []
+    """Aggregate frequent senders for `user_id` with safe `https://` unsubscribe URLs."""
+    clauses: list[str] = ["user_id = ?"]
+    params: list[Any] = [user_id]
     if category:
         clauses.append("category = ?")
         params.append(category)
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where = f"WHERE {' AND '.join(clauses)}"
     params.append(limit)
 
     rows = await db.fetchall(
@@ -191,7 +207,10 @@ async def list_noisy_senders(
         tuple(params),
     )
 
-    rules = await db.fetchall("SELECT id, match_type, pattern, category FROM mail_rules WHERE enabled = 1")
+    rules = await db.fetchall(
+        "SELECT id, match_type, pattern, category FROM mail_rules WHERE user_id = ? AND enabled = 1",
+        (user_id,),
+    )
     email_rules: dict[str, dict[str, Any]] = {}
     domain_rules: dict[str, dict[str, Any]] = {}
     for rule in rules:

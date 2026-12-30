@@ -8,6 +8,7 @@ from typing import Any
 
 from atrium.config import Settings
 from atrium.core.approvals import record_audit
+from atrium.core.auth import ADMIN_USER_ID
 from atrium.core.db import Database, new_id, utc_now_iso
 from atrium.core.llm import LLMClient, Priority
 from atrium.modules.mail.providers.base import DraftResult, parse_sender_identity
@@ -55,16 +56,17 @@ async def list_drafts(
     item_id: str | None = None,
     status: str | None = None,
     limit: int = 50,
+    user_id: str = ADMIN_USER_ID,
 ) -> list[dict[str, Any]]:
-    clauses: list[str] = []
-    params: list[Any] = []
+    clauses: list[str] = ["d.user_id = ?"]
+    params: list[Any] = [user_id]
     if item_id:
         clauses.append("d.item_id = ?")
         params.append(item_id)
     if status:
         clauses.append("d.status = ?")
         params.append(status)
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where = f"WHERE {' AND '.join(clauses)}"
     params.append(limit)
     rows = await db.fetchall(
         f"""
@@ -81,17 +83,34 @@ async def list_drafts(
     return [dict(r) for r in rows]
 
 
-async def get_draft(db: Database, draft_id: str) -> dict[str, Any] | None:
-    row = await db.fetchone(
-        """
-        SELECT d.*, a.label AS account_label, a.provider AS account_provider, m.subject AS original_subject
-        FROM mail_drafts d
-        JOIN mail_accounts a ON a.id = d.account_id
-        JOIN mail_items m ON m.id = d.item_id
-        WHERE d.id = ?
-        """,
-        (draft_id,),
-    )
+async def get_draft(
+    db: Database,
+    draft_id: str,
+    *,
+    user_id: str | None = None,
+) -> dict[str, Any] | None:
+    if user_id is not None:
+        row = await db.fetchone(
+            """
+            SELECT d.*, a.label AS account_label, a.provider AS account_provider, m.subject AS original_subject
+            FROM mail_drafts d
+            JOIN mail_accounts a ON a.id = d.account_id
+            JOIN mail_items m ON m.id = d.item_id
+            WHERE d.id = ? AND d.user_id = ?
+            """,
+            (draft_id, user_id),
+        )
+    else:
+        row = await db.fetchone(
+            """
+            SELECT d.*, a.label AS account_label, a.provider AS account_provider, m.subject AS original_subject
+            FROM mail_drafts d
+            JOIN mail_accounts a ON a.id = d.account_id
+            JOIN mail_items m ON m.id = d.item_id
+            WHERE d.id = ?
+            """,
+            (draft_id,),
+        )
     return dict(row) if row is not None else None
 
 
@@ -102,8 +121,12 @@ async def update_draft(
     body_text: str | None = None,
     subject: str | None = None,
     to_address: str | None = None,
+    user_id: str = ADMIN_USER_ID,
 ) -> dict[str, Any] | None:
-    existing = await db.fetchone("SELECT * FROM mail_drafts WHERE id = ?", (draft_id,))
+    existing = await db.fetchone(
+        "SELECT * FROM mail_drafts WHERE id = ? AND user_id = ?",
+        (draft_id, user_id),
+    )
     if existing is None:
         return None
     updates: list[str] = []
@@ -118,12 +141,12 @@ async def update_draft(
         updates.append("to_address = ?")
         params.append(to_address.strip() or existing["to_address"])
     if updates:
-        params.append(draft_id)
+        params.extend([draft_id, user_id])
         await db.execute(
-            f"UPDATE mail_drafts SET {', '.join(updates)} WHERE id = ?",
+            f"UPDATE mail_drafts SET {', '.join(updates)} WHERE id = ? AND user_id = ?",
             tuple(params),
         )
-    return await get_draft(db, draft_id)
+    return await get_draft(db, draft_id, user_id=user_id)
 
 
 async def generate_draft(
@@ -173,17 +196,19 @@ async def generate_draft(
 
     draft_id = new_id()
     now = utc_now_iso()
+    owner_id = str(item.get("user_id") or ADMIN_USER_ID)
     subject = normalize_reply_subject(item.get("subject"))
     await db.execute(
         """
         INSERT INTO mail_drafts (
-            id, item_id, account_id, to_address, subject, body_text,
+            id, user_id, item_id, account_id, to_address, subject, body_text,
             instructions, model_used, status, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'local', ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?)
         """,
         (
             draft_id,
+            owner_id,
             item["id"],
             item["account_id"],
             to_addr,
@@ -194,7 +219,7 @@ async def generate_draft(
             now,
         ),
     )
-    row = await get_draft(db, draft_id)
+    row = await get_draft(db, draft_id, user_id=owner_id)
     assert row is not None
     return row
 
@@ -231,8 +256,10 @@ async def push_draft(
             """,
             (result.provider_draft_id, now, draft["id"]),
         )
+        owner_id = str(draft.get("user_id") or account.get("user_id") or ADMIN_USER_ID)
         await record_audit(
             db,
+            user_id=owner_id,
             actor=actor,
             module="mail",
             action="mail.draft_pushed",
@@ -249,17 +276,19 @@ async def push_draft(
                 "provider_draft_id": result.provider_draft_id,
             },
         )
-        updated = await get_draft(db, draft["id"])
+        updated = await get_draft(db, draft["id"], user_id=owner_id)
         assert updated is not None
         return updated
     except Exception as exc:
         err_msg = str(exc)
+        owner_id = str(draft.get("user_id") or account.get("user_id") or ADMIN_USER_ID)
         await db.execute(
             "UPDATE mail_drafts SET status = 'failed', error = ? WHERE id = ?",
             (err_msg, draft["id"]),
         )
         await record_audit(
             db,
+            user_id=owner_id,
             actor=actor,
             module="mail",
             action="mail.draft_push_failed",

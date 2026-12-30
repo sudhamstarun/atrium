@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from atrium.core.approvals import record_audit
+from atrium.core.auth import current_principal, require_principal
 from atrium.core.db import Database, new_id, utc_now_iso
 from atrium.core.llm import (
     OllamaRequestError,
@@ -127,6 +128,7 @@ async def _append_message(
 
 @router.post("")
 async def chat(request: Request, body: ChatRequest) -> EventSourceResponse:
+    principal = require_principal()
     db: Database = request.app.state.db
     llm = request.app.state.llm
     registry: ModuleRegistry = request.app.state.registry
@@ -135,8 +137,8 @@ async def chat(request: Request, body: ChatRequest) -> EventSourceResponse:
     is_new_conversation = body.conversation_id is None
     if not is_new_conversation:
         conv = await db.fetchone(
-            "SELECT * FROM conversations WHERE id = ?",
-            (body.conversation_id,),
+            "SELECT * FROM conversations WHERE id = ? AND user_id = ?",
+            (body.conversation_id, principal.user_id),
         )
         if conv is None:
             raise HTTPException(
@@ -184,10 +186,10 @@ async def chat(request: Request, body: ChatRequest) -> EventSourceResponse:
         title = body.message.strip().splitlines()[0][:80]
         await db.execute(
             """
-            INSERT INTO conversations (id, title, model, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO conversations (id, user_id, title, model, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (conversation_id, title, model, now, now),
+            (conversation_id, principal.user_id, title, model, now, now),
         )
         await _append_message(
             db,
@@ -216,6 +218,7 @@ async def chat(request: Request, body: ChatRequest) -> EventSourceResponse:
         }
         last_message_id = ""
         max_iterations = settings.max_tool_iterations
+        ctx_token = current_principal.set(principal)
 
         try:
             for turn in range(max_iterations):
@@ -330,7 +333,8 @@ async def chat(request: Request, body: ChatRequest) -> EventSourceResponse:
                         err_payload = {"error": f"Invalid tool arguments: {exc}"}
                         await record_audit(
                             db,
-                            actor="chat:user",
+                            user_id=principal.user_id,
+                            actor=principal.actor,
                             module=tool_def.module if tool_def else None,
                             action="tool.executed",
                             target_type="tool",
@@ -387,9 +391,10 @@ async def chat(request: Request, body: ChatRequest) -> EventSourceResponse:
                         raw_name,
                         parsed_args,
                         db=db,
-                        actor="chat:user",
+                        actor=principal.actor,
                         conversation_id=conversation_id,
                         call_id=call_id,
+                        user_id=principal.user_id,
                     )
                     status = outcome["status"]
                     tool_result = outcome["result"]
@@ -469,5 +474,7 @@ async def chat(request: Request, body: ChatRequest) -> EventSourceResponse:
                     "conversation_id": conversation_id,
                 },
             )
+        finally:
+            current_principal.reset(ctx_token)
 
     return EventSourceResponse(event_generator())

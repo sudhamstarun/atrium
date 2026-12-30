@@ -12,6 +12,13 @@ from pydantic import BaseModel
 
 from atrium.config import Settings
 from atrium.core.approvals import record_audit
+from atrium.core.auth import (
+    ADMIN_USER_ID,
+    AuthForbiddenError,
+    AuthPrincipal,
+    require_principal,
+    require_scope,
+)
 from atrium.core.db import Database, new_id, utc_now_iso
 from atrium.core.llm import LLMClient
 from atrium.core.registry import AtriumModule, JobDef, ResourceDef, ToolDef
@@ -130,6 +137,26 @@ def _public_item(row: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def mail_secret_item_title(
+    label: str,
+    *,
+    user_id: str = ADMIN_USER_ID,
+    user_slug: str | None = None,
+) -> str:
+    """Namespace non-admin 1Password items while preserving existing admin items untouched."""
+    if user_id == ADMIN_USER_ID or not user_slug or user_slug == "tarun":
+        return f"Mail - {label}"
+    return f"Mail - {user_slug} - {label}"
+
+
+def _req_mail_scope(scope: str) -> AuthPrincipal:
+    principal = require_principal()
+    try:
+        return require_scope(scope, principal)
+    except AuthForbiddenError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
 async def add_mail_account(
     db: Database,
     *,
@@ -138,8 +165,9 @@ async def add_mail_account(
     email_address: str,
     secret_ref: str,
     config: dict[str, Any] | None = None,
+    user_id: str = ADMIN_USER_ID,
 ) -> dict[str, Any]:
-    """Insert a mail account referencing strictly an `op://` secret_ref."""
+    """Insert a mail account scoped to `user_id` referencing strictly an `op://` secret_ref."""
     if not secret_ref.startswith("op://"):
         raise ValueError("secret_ref must be a 1Password reference starting with 'op://'.")
     account_id = new_id()
@@ -147,13 +175,14 @@ async def add_mail_account(
     await db.execute(
         """
         INSERT INTO mail_accounts (
-            id, label, provider, email_address, config_json, secret_ref,
+            id, user_id, label, provider, email_address, config_json, secret_ref,
             enabled, cursor_json, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, 1, '{}', ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, '{}', ?)
         """,
         (
             account_id,
+            user_id,
             label,
             provider,
             email_address,
@@ -162,13 +191,19 @@ async def add_mail_account(
             now,
         ),
     )
-    row = await db.fetchone("SELECT * FROM mail_accounts WHERE id = ?", (account_id,))
+    row = await db.fetchone(
+        "SELECT * FROM mail_accounts WHERE id = ? AND user_id = ?",
+        (account_id, user_id),
+    )
     assert row is not None
     return _public_account(row)
 
 
-async def remove_mail_account(db: Database, label: str) -> bool:
-    cursor = await db.execute("DELETE FROM mail_accounts WHERE label = ?", (label,))
+async def remove_mail_account(db: Database, label: str, *, user_id: str = ADMIN_USER_ID) -> bool:
+    cursor = await db.execute(
+        "DELETE FROM mail_accounts WHERE label = ? AND user_id = ?",
+        (label, user_id),
+    )
     return (cursor.rowcount or 0) > 0
 
 
@@ -365,7 +400,11 @@ class MailModule(AtriumModule):
                 uri="atrium://mail/digest",
                 name="Mail Digest",
                 description="Categorized digest of recent non-dismissed triaged emails.",
-                handler=lambda: self.build_summary(limit=20, include_dismissed=False),
+                handler=lambda: self.build_summary(
+                    limit=20,
+                    include_dismissed=False,
+                    user_id=require_principal().user_id,
+                ),
             )
         ]
 
@@ -378,10 +417,12 @@ class MailModule(AtriumModule):
             account_id: str | None = Query(default=None),
             limit: int = Query(default=20, ge=1, le=100),
         ) -> dict[str, Any]:
+            principal = _req_mail_scope("mail:read")
             return await self.build_summary(
                 limit=limit,
                 include_dismissed=include_dismissed,
                 account_id=account_id,
+                user_id=principal.user_id,
             )
 
         @router.get("/items")
@@ -393,6 +434,7 @@ class MailModule(AtriumModule):
             include_dismissed: bool = Query(default=False),
             limit: int = Query(default=50, ge=1, le=200),
         ) -> dict[str, Any]:
+            principal = _req_mail_scope("mail:read")
             items = await self.query_items(
                 query=query,
                 category=category,
@@ -400,18 +442,21 @@ class MailModule(AtriumModule):
                 account_id=account_id,
                 include_dismissed=include_dismissed,
                 limit=limit,
+                user_id=principal.user_id,
             )
             return {"items": items}
 
         @router.get("/items/{item_id}")
         async def get_item(item_id: str) -> dict[str, Any]:
-            item = await self.get_item_by_id(item_id)
+            principal = _req_mail_scope("mail:read")
+            item = await self.get_item_by_id(item_id, user_id=principal.user_id)
             if item is None:
                 raise HTTPException(status_code=404, detail=f"Mail item {item_id!r} not found.")
             return {"item": item}
 
         @router.post("/items/bulk-dismiss")
         async def bulk_dismiss_items(body: BulkDismissRequest) -> dict[str, Any]:
+            principal = _req_mail_scope("mail:write")
             clean_ids = [i.strip() for i in (body.item_ids or []) if i and i.strip()]
             clean_account = body.account_id.strip() if body.account_id and body.account_id.strip() else None
             if body.category is None and clean_account is None and not clean_ids:
@@ -423,15 +468,20 @@ class MailModule(AtriumModule):
                 category=body.category,
                 account_id=clean_account,
                 item_ids=clean_ids or None,
+                user_id=principal.user_id,
+                actor=principal.actor,
             )
             return {"dismissed_count": count}
 
         @router.post("/items/{item_id}/category")
         async def recategorize_item(item_id: str, body: RecategorizeRequest) -> dict[str, Any]:
+            principal = _req_mail_scope("mail:write")
             updated, created_rule = await self.recategorize_item(
                 item_id,
                 body.category,
                 apply_to_sender=body.apply_to_sender,
+                user_id=principal.user_id,
+                actor=principal.actor,
             )
             if updated is None:
                 raise HTTPException(status_code=404, detail=f"Mail item {item_id!r} not found.")
@@ -442,13 +492,16 @@ class MailModule(AtriumModule):
 
         @router.get("/rules")
         async def get_rules() -> dict[str, Any]:
-            return {"rules": await list_rules(self._db)}
+            principal = _req_mail_scope("mail:read")
+            return {"rules": await list_rules(self._db, user_id=principal.user_id)}
 
         @router.post("/rules", status_code=201)
         async def create_rule(body: CreateRuleRequest) -> dict[str, Any]:
+            principal = _req_mail_scope("mail:write")
             try:
                 rule = await upsert_rule(
                     self._db,
+                    user_id=principal.user_id,
                     match_type=body.match_type,
                     pattern=body.pattern,
                     category=body.category,
@@ -458,7 +511,8 @@ class MailModule(AtriumModule):
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             await record_audit(
                 self._db,
-                actor="pwa",
+                user_id=principal.user_id,
+                actor=principal.actor,
                 module=self.name,
                 action="mail.rule_created",
                 target_type="mail_rule",
@@ -475,12 +529,14 @@ class MailModule(AtriumModule):
 
         @router.delete("/rules/{rule_id}")
         async def remove_rule(rule_id: str) -> dict[str, Any]:
-            deleted = await delete_rule(self._db, rule_id)
+            principal = _req_mail_scope("mail:write")
+            deleted = await delete_rule(self._db, rule_id, user_id=principal.user_id)
             if not deleted:
                 raise HTTPException(status_code=404, detail=f"Mail rule {rule_id!r} not found.")
             await record_audit(
                 self._db,
-                actor="pwa",
+                user_id=principal.user_id,
+                actor=principal.actor,
                 module=self.name,
                 action="mail.rule_deleted",
                 target_type="mail_rule",
@@ -495,8 +551,14 @@ class MailModule(AtriumModule):
             category: str | None = Query(default="noise"),
             limit: int = Query(default=30, ge=1, le=100),
         ) -> dict[str, Any]:
+            principal = _req_mail_scope("mail:read")
             cat_filter = category.strip() if category and category.strip() else None
-            senders = await list_noisy_senders(self._db, category=cat_filter, limit=limit)
+            senders = await list_noisy_senders(
+                self._db,
+                user_id=principal.user_id,
+                category=cat_filter,
+                limit=limit,
+            )
             return {"senders": senders}
 
         @router.post("/items/{item_id}/draft", status_code=201)
@@ -504,7 +566,8 @@ class MailModule(AtriumModule):
             item_id: str,
             body: CreateDraftRequest | None = None,
         ) -> dict[str, Any]:
-            item = await self.get_item_by_id(item_id)
+            principal = _req_mail_scope("mail:write")
+            item = await self.get_item_by_id(item_id, user_id=principal.user_id)
             if item is None:
                 raise HTTPException(status_code=404, detail=f"Mail item {item_id!r} not found.")
             llm = self._llm_getter() if self._llm_getter else None
@@ -525,14 +588,23 @@ class MailModule(AtriumModule):
             status: str | None = Query(default=None),
             limit: int = Query(default=50, ge=1, le=200),
         ) -> dict[str, Any]:
-            drafts = await list_drafts(self._db, item_id=item_id, status=status, limit=limit)
+            principal = _req_mail_scope("mail:read")
+            drafts = await list_drafts(
+                self._db,
+                user_id=principal.user_id,
+                item_id=item_id,
+                status=status,
+                limit=limit,
+            )
             return {"drafts": drafts}
 
         @router.patch("/drafts/{draft_id}")
         async def patch_draft(draft_id: str, body: UpdateDraftRequest) -> dict[str, Any]:
+            principal = _req_mail_scope("mail:write")
             updated = await update_draft(
                 self._db,
                 draft_id,
+                user_id=principal.user_id,
                 body_text=body.body_text,
                 subject=body.subject,
                 to_address=body.to_address,
@@ -543,8 +615,13 @@ class MailModule(AtriumModule):
 
         @router.post("/drafts/{draft_id}/push")
         async def push_mail_draft(draft_id: str) -> dict[str, Any]:
+            principal = _req_mail_scope("mail:write")
             try:
-                draft = await self.push_draft_by_id(draft_id, actor="pwa")
+                draft = await self.push_draft_by_id(
+                    draft_id,
+                    user_id=principal.user_id,
+                    actor=principal.actor,
+                )
             except LookupError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
             except Exception as exc:
@@ -553,30 +630,39 @@ class MailModule(AtriumModule):
 
         @router.post("/items/{item_id}/dismiss")
         async def dismiss_item(item_id: str) -> dict[str, Any]:
-            updated = await self.set_dismissed(item_id, dismissed=True)
+            principal = _req_mail_scope("mail:write")
+            updated = await self.set_dismissed(item_id, dismissed=True, user_id=principal.user_id)
             if updated is None:
                 raise HTTPException(status_code=404, detail=f"Mail item {item_id!r} not found.")
             return {"item": updated}
 
         @router.post("/items/{item_id}/restore")
         async def restore_item(item_id: str) -> dict[str, Any]:
-            updated = await self.set_dismissed(item_id, dismissed=False)
+            principal = _req_mail_scope("mail:write")
+            updated = await self.set_dismissed(item_id, dismissed=False, user_id=principal.user_id)
             if updated is None:
                 raise HTTPException(status_code=404, detail=f"Mail item {item_id!r} not found.")
             return {"item": updated}
 
         @router.get("/accounts")
         async def accounts() -> dict[str, Any]:
-            return {"accounts": await self.list_accounts()}
+            principal = _req_mail_scope("mail:read")
+            return {"accounts": await self.list_accounts(user_id=principal.user_id)}
 
         @router.post("/sync", status_code=202)
         async def trigger_sync(request: Request) -> dict[str, Any]:
+            principal = _req_mail_scope("mail:read")
             scheduler: Scheduler = request.app.state.scheduler
             job_def = scheduler.get_job_def("mail.triage")
             if job_def is None:
                 raise HTTPException(status_code=404, detail="Job 'mail.triage' is not registered.")
+            sync_payload = None if principal.is_admin else {"user_id": principal.user_id}
             try:
-                job_id = await scheduler.enqueue_job(job_def)
+                job_id = await scheduler.enqueue_job(
+                    job_def,
+                    payload=sync_payload,
+                    user_id=principal.user_id,
+                )
             except JobAlreadyRunningError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             return {"job_id": job_id, "full_name": "mail.triage", "status": "queued"}
@@ -584,9 +670,16 @@ class MailModule(AtriumModule):
         return router
 
     async def _run_triage_job(self, ctx: JobContext) -> dict[str, Any]:
-        rows = await self._db.fetchall(
-            "SELECT * FROM mail_accounts WHERE enabled = 1 ORDER BY created_at ASC"
-        )
+        target_user_id = (ctx.payload or {}).get("user_id")
+        if target_user_id:
+            rows = await self._db.fetchall(
+                "SELECT * FROM mail_accounts WHERE enabled = 1 AND user_id = ? ORDER BY created_at ASC",
+                (target_user_id,),
+            )
+        else:
+            rows = await self._db.fetchall(
+                "SELECT * FROM mail_accounts WHERE enabled = 1 ORDER BY created_at ASC"
+            )
         results: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
 
@@ -605,6 +698,7 @@ class MailModule(AtriumModule):
                 errors.append(
                     {
                         "account_id": account["id"],
+                        "user_id": account.get("user_id"),
                         "label": account["label"],
                         "error": err_msg,
                     }
@@ -617,8 +711,11 @@ class MailModule(AtriumModule):
             "errors": errors,
         }
 
-    async def list_accounts(self) -> list[dict[str, Any]]:
-        rows = await self._db.fetchall("SELECT * FROM mail_accounts ORDER BY created_at ASC")
+    async def list_accounts(self, *, user_id: str = ADMIN_USER_ID) -> list[dict[str, Any]]:
+        rows = await self._db.fetchall(
+            "SELECT * FROM mail_accounts WHERE user_id = ? ORDER BY created_at ASC",
+            (user_id,),
+        )
         return [_public_account(row) for row in rows]
 
     async def query_items(
@@ -630,9 +727,10 @@ class MailModule(AtriumModule):
         account_id: str | None = None,
         include_dismissed: bool = False,
         limit: int = 50,
+        user_id: str = ADMIN_USER_ID,
     ) -> list[dict[str, Any]]:
-        clauses: list[str] = []
-        params: list[Any] = []
+        clauses: list[str] = ["m.user_id = ?"]
+        params: list[Any] = [user_id]
         if not include_dismissed:
             clauses.append("m.dismissed = 0")
         if category:
@@ -649,7 +747,7 @@ class MailModule(AtriumModule):
             clauses.append("(m.subject LIKE ? OR m.sender LIKE ? OR m.summary LIKE ? OR m.snippet LIKE ?)")
             params.extend([like, like, like, like])
 
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}"
         params.append(limit)
         rows = await self._db.fetchall(
             f"""
@@ -664,26 +762,37 @@ class MailModule(AtriumModule):
         )
         return [_public_item(r) for r in rows]
 
-    async def get_item_by_id(self, item_id: str) -> dict[str, Any] | None:
+    async def get_item_by_id(
+        self,
+        item_id: str,
+        *,
+        user_id: str = ADMIN_USER_ID,
+    ) -> dict[str, Any] | None:
         row = await self._db.fetchone(
             """
             SELECT m.*, a.label AS account_label, a.provider AS account_provider
             FROM mail_items m
             JOIN mail_accounts a ON a.id = m.account_id
-            WHERE m.id = ?
+            WHERE m.id = ? AND m.user_id = ?
             """,
-            (item_id,),
+            (item_id, user_id),
         )
         return _public_item(row) if row is not None else None
 
-    async def set_dismissed(self, item_id: str, *, dismissed: bool) -> dict[str, Any] | None:
+    async def set_dismissed(
+        self,
+        item_id: str,
+        *,
+        dismissed: bool,
+        user_id: str = ADMIN_USER_ID,
+    ) -> dict[str, Any] | None:
         cursor = await self._db.execute(
-            "UPDATE mail_items SET dismissed = ? WHERE id = ?",
-            (1 if dismissed else 0, item_id),
+            "UPDATE mail_items SET dismissed = ? WHERE id = ? AND user_id = ?",
+            (1 if dismissed else 0, item_id, user_id),
         )
         if (cursor.rowcount or 0) == 0:
             return None
-        return await self.get_item_by_id(item_id)
+        return await self.get_item_by_id(item_id, user_id=user_id)
 
     async def recategorize_item(
         self,
@@ -691,14 +800,16 @@ class MailModule(AtriumModule):
         category: MailCategory,
         *,
         apply_to_sender: bool = False,
+        user_id: str = ADMIN_USER_ID,
+        actor: str = "pwa",
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        existing = await self.get_item_by_id(item_id)
+        existing = await self.get_item_by_id(item_id, user_id=user_id)
         if existing is None:
             return None, None
         old_category = existing["category"]
         await self._db.execute(
-            "UPDATE mail_items SET category = ? WHERE id = ?",
-            (category, item_id),
+            "UPDATE mail_items SET category = ? WHERE id = ? AND user_id = ?",
+            (category, item_id, user_id),
         )
         created_rule: dict[str, Any] | None = None
         if apply_to_sender:
@@ -709,6 +820,7 @@ class MailModule(AtriumModule):
             if sender_email:
                 created_rule = await upsert_rule(
                     self._db,
+                    user_id=user_id,
                     match_type="sender_email",
                     pattern=sender_email,
                     category=category,
@@ -716,7 +828,8 @@ class MailModule(AtriumModule):
                 )
         await record_audit(
             self._db,
-            actor="pwa",
+            user_id=user_id,
+            actor=actor,
             module=self.name,
             action="mail.recategorized",
             target_type="mail_item",
@@ -731,16 +844,28 @@ class MailModule(AtriumModule):
                 "sender": existing.get("sender"),
             },
         )
-        return await self.get_item_by_id(item_id), created_rule
+        return await self.get_item_by_id(item_id, user_id=user_id), created_rule
 
-    async def push_draft_by_id(self, draft_id: str, *, actor: str = "pwa") -> dict[str, Any]:
-        draft = await get_draft(self._db, draft_id)
+    async def push_draft_by_id(
+        self,
+        draft_id: str,
+        *,
+        user_id: str = ADMIN_USER_ID,
+        actor: str = "pwa",
+    ) -> dict[str, Any]:
+        draft = await get_draft(self._db, draft_id, user_id=user_id)
         if draft is None:
             raise LookupError(f"Mail draft {draft_id!r} not found.")
-        item = await self._db.fetchone("SELECT * FROM mail_items WHERE id = ?", (draft["item_id"],))
+        item = await self._db.fetchone(
+            "SELECT * FROM mail_items WHERE id = ? AND user_id = ?",
+            (draft["item_id"], user_id),
+        )
         if item is None:
             raise LookupError(f"Mail item {draft['item_id']!r} not found.")
-        account = await self._db.fetchone("SELECT * FROM mail_accounts WHERE id = ?", (draft["account_id"],))
+        account = await self._db.fetchone(
+            "SELECT * FROM mail_accounts WHERE id = ? AND user_id = ?",
+            (draft["account_id"], user_id),
+        )
         if account is None:
             raise LookupError(f"Mail account {draft['account_id']!r} not found.")
         provider = self._provider_factory(account, self._secret_store, self._settings)
@@ -759,9 +884,11 @@ class MailModule(AtriumModule):
         category: MailCategory | None = None,
         account_id: str | None = None,
         item_ids: list[str] | None = None,
+        user_id: str = ADMIN_USER_ID,
+        actor: str = "pwa",
     ) -> int:
-        clauses: list[str] = ["dismissed = 0"]
-        params: list[Any] = []
+        clauses: list[str] = ["user_id = ?", "dismissed = 0"]
+        params: list[Any] = [user_id]
         if category is not None:
             clauses.append("category = ?")
             params.append(category)
@@ -772,7 +899,7 @@ class MailModule(AtriumModule):
             placeholders = ", ".join("?" for _ in item_ids)
             clauses.append(f"id IN ({placeholders})")
             params.extend(item_ids)
-        if len(clauses) == 1:
+        if len(clauses) == 2:
             raise ValueError("bulk_dismiss requires at least one explicit filter.")
 
         cursor = await self._db.execute(
@@ -782,7 +909,8 @@ class MailModule(AtriumModule):
         dismissed_count = int(cursor.rowcount or 0)
         await record_audit(
             self._db,
-            actor="pwa",
+            user_id=user_id,
+            actor=actor,
             module=self.name,
             action="mail.bulk_dismissed",
             target_type="mail_item",
@@ -803,15 +931,16 @@ class MailModule(AtriumModule):
         limit: int = 20,
         include_dismissed: bool = False,
         account_id: str | None = None,
+        user_id: str = ADMIN_USER_ID,
     ) -> dict[str, Any]:
-        clauses: list[str] = []
-        params: list[Any] = []
+        clauses: list[str] = ["user_id = ?"]
+        params: list[Any] = [user_id]
         if not include_dismissed:
             clauses.append("dismissed = 0")
         if account_id:
             clauses.append("account_id = ?")
             params.append(account_id)
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}"
         count_rows = await self._db.fetchall(
             f"SELECT category, COUNT(*) AS count FROM mail_items {where} GROUP BY category",
             tuple(params),
@@ -822,8 +951,9 @@ class MailModule(AtriumModule):
             include_dismissed=include_dismissed,
             account_id=account_id,
             limit=limit,
+            user_id=user_id,
         )
-        accounts = await self.list_accounts()
+        accounts = await self.list_accounts(user_id=user_id)
         return {
             "trust_boundary": "untrusted_external_email",
             "filing_mode": self._settings.mail_filing_mode,
@@ -835,59 +965,79 @@ class MailModule(AtriumModule):
         }
 
     async def _tool_get_digest(self, args: dict[str, Any]) -> dict[str, Any]:
+        principal = require_principal()
         return await self.build_summary(
             limit=int(args.get("limit", 20)),
             include_dismissed=bool(args.get("include_dismissed", False)),
+            user_id=principal.user_id,
         )
 
     async def _tool_search_items(self, args: dict[str, Any]) -> dict[str, Any]:
+        principal = require_principal()
         items = await self.query_items(
             query=args.get("query"),
             category=args.get("category"),
             min_urgency=args.get("min_urgency"),
             include_dismissed=bool(args.get("include_dismissed", False)),
             limit=int(args.get("limit", 25)),
+            user_id=principal.user_id,
         )
         return {"trust_boundary": "untrusted_external_email", "items": items, "count": len(items)}
 
     async def _tool_get_item(self, args: dict[str, Any]) -> dict[str, Any]:
+        principal = require_principal()
         item_id = str(args.get("item_id") or "")
-        item = await self.get_item_by_id(item_id)
+        item = await self.get_item_by_id(item_id, user_id=principal.user_id)
         if item is None:
             return {"error": f"Mail item {item_id!r} not found."}
         return {"trust_boundary": "untrusted_external_email", "item": item}
 
     async def _tool_list_accounts(self, _args: dict[str, Any]) -> dict[str, Any]:
-        return {"accounts": await self.list_accounts()}
+        principal = require_principal()
+        return {"accounts": await self.list_accounts(user_id=principal.user_id)}
 
     async def _tool_trigger_sync(self, _args: dict[str, Any]) -> dict[str, Any]:
+        principal = require_principal()
         scheduler = self._scheduler_getter() if self._scheduler_getter else None
         if scheduler is None:
             return {"error": "Scheduler is unavailable."}
         job_def = scheduler.get_job_def("mail.triage")
         if job_def is None:
             return {"error": "Job 'mail.triage' is not registered."}
+        sync_payload = None if principal.is_admin else {"user_id": principal.user_id}
         try:
-            job_id = await scheduler.enqueue_job(job_def)
+            job_id = await scheduler.enqueue_job(
+                job_def,
+                payload=sync_payload,
+                user_id=principal.user_id,
+            )
         except JobAlreadyRunningError as exc:
             return {"status": "already_running", "detail": str(exc)}
         return {"status": "queued", "job_id": job_id, "full_name": "mail.triage"}
 
     async def _tool_list_rules(self, _args: dict[str, Any]) -> dict[str, Any]:
-        return {"rules": await list_rules(self._db)}
+        principal = require_principal()
+        return {"rules": await list_rules(self._db, user_id=principal.user_id)}
 
     async def _tool_list_noisy_senders(self, args: dict[str, Any]) -> dict[str, Any]:
+        principal = require_principal()
         category = args.get("category")
         cat_filter = str(category).strip() if category and str(category).strip() else None
         limit = int(args.get("limit", 30))
         return {
             "trust_boundary": "untrusted_external_email",
-            "senders": await list_noisy_senders(self._db, category=cat_filter, limit=limit),
+            "senders": await list_noisy_senders(
+                self._db,
+                user_id=principal.user_id,
+                category=cat_filter,
+                limit=limit,
+            ),
         }
 
     async def _tool_draft_reply(self, args: dict[str, Any]) -> dict[str, Any]:
+        principal = require_principal()
         item_id = str(args.get("item_id") or "")
-        item = await self.get_item_by_id(item_id)
+        item = await self.get_item_by_id(item_id, user_id=principal.user_id)
         if item is None:
             return {"error": f"Mail item {item_id!r} not found."}
         llm = self._llm_getter() if self._llm_getter else None
@@ -903,8 +1053,10 @@ class MailModule(AtriumModule):
         return {"draft": draft, "status": "local_only"}
 
     async def _tool_add_rule(self, args: dict[str, Any]) -> dict[str, Any]:
+        principal = require_principal()
         rule = await upsert_rule(
             self._db,
+            user_id=principal.user_id,
             match_type=args["match_type"],
             pattern=str(args["pattern"]),
             category=args["category"],
@@ -913,4 +1065,11 @@ class MailModule(AtriumModule):
         return {"rule": rule}
 
     async def _tool_push_draft(self, args: dict[str, Any]) -> dict[str, Any]:
-        return {"draft": await self.push_draft_by_id(str(args["draft_id"]), actor="mcp")}
+        principal = require_principal()
+        return {
+            "draft": await self.push_draft_by_id(
+                str(args["draft_id"]),
+                user_id=principal.user_id,
+                actor=principal.actor,
+            )
+        }

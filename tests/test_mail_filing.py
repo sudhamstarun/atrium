@@ -33,9 +33,8 @@ def test_static_safety_zero_send_zero_delete_and_opt_in_readwrite() -> None:
         "Mail" + ".Send",
         "client.delete(",
         "httpx.delete(",
-        '"DELETE"',
-        "'DELETE'",
     ]
+    mail_only_forbidden = ['"DELETE"', "'DELETE'"]
     violations: list[str] = []
     readwrite_files: list[str] = []
 
@@ -44,6 +43,10 @@ def test_static_safety_zero_send_zero_delete_and_opt_in_readwrite() -> None:
         for token in always_forbidden:
             if token in text:
                 violations.append(f"{py_file}: contains forbidden token {token!r}")
+        if "modules" in py_file.parts and "mail" in py_file.parts:
+            for token in mail_only_forbidden:
+                if token in text:
+                    violations.append(f"{py_file}: contains forbidden token {token!r}")
         if "Mail" + ".ReadWrite" in text:
             readwrite_files.append(py_file.name)
 

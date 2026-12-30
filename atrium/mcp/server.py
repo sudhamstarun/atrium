@@ -13,6 +13,7 @@ from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, Streamable
 from mcp.server.transport_security import TransportSecuritySettings
 
 from atrium import __version__
+from atrium.core.auth import require_principal
 from atrium.core.db import Database
 from atrium.core.registry import ModuleRegistry
 
@@ -49,11 +50,14 @@ def build_mcp_server(
         _ctx: ServerRequestContext[Any],
         params: types.CallToolRequestParams,
     ) -> types.CallToolResult:
+        principal = require_principal()
+        effective_actor = actor if principal.auth_method == "bootstrap_token" else principal.actor
         outcome = await registry.execute_tool(
             params.name,
             dict(params.arguments or {}),
             db=db,
-            actor=actor,
+            actor=effective_actor,
+            user_id=principal.user_id,
         )
         payload = outcome["result"]
         if isinstance(payload, str):
@@ -84,6 +88,7 @@ def build_mcp_server(
         _ctx: ServerRequestContext[Any],
         params: types.ReadResourceRequestParams,
     ) -> types.ReadResourceResult:
+        require_principal()
         res_def, data = await registry.read_resource(str(params.uri))
         text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, default=str)
         return types.ReadResourceResult(

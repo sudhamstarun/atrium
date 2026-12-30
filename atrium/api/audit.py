@@ -7,6 +7,8 @@ from typing import Any
 
 from fastapi import APIRouter, Query, Request
 
+from atrium.core.auth import require_principal
+
 router = APIRouter(prefix="/v1/audit", tags=["audit"])
 
 
@@ -28,11 +30,16 @@ async def list_audit(
     request: Request,
     module: str | None = Query(default=None),
     actor: str | None = Query(default=None),
+    all_users: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> dict[str, Any]:
+    principal = require_principal()
     db = request.app.state.db
     clauses: list[str] = []
     params: list[Any] = []
+    if not (all_users and principal.is_admin):
+        clauses.append("user_id = ?")
+        params.append(principal.user_id)
     if module:
         clauses.append("module = ?")
         params.append(module)

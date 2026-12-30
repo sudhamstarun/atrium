@@ -11,6 +11,14 @@ import sys
 import uvicorn
 
 from atrium.config import Settings
+from atrium.core.auth import (
+    ADMIN_USER_ID,
+    create_invite,
+    create_user_token,
+    get_user_by_email,
+    list_users,
+    sync_admin_user_from_settings,
+)
 from atrium.core.db import Database
 from atrium.core.secrets import build_secret_store, format_op_ref
 from atrium.core.security import generate_token, load_api_token, store_api_token
@@ -239,6 +247,98 @@ async def _mail_remove(label: str) -> int:
     return 0
 
 
+async def _user_list() -> int:
+    settings = Settings()
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        await sync_admin_user_from_settings(db, settings)
+        users = await list_users(db)
+    finally:
+        await db.close()
+    for u in users:
+        state = "active" if u["active"] else "disabled"
+        print(
+            f"- {u['id']} [{u['role']}, {state}] {u['slug']} <{u['email']}> "
+            f"({u['display_name']}) passkeys={u['passkey_count']} tokens={u['active_token_count']}"
+        )
+    return 0
+
+
+async def _user_invite(args: argparse.Namespace) -> int:
+    settings = Settings()
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        await sync_admin_user_from_settings(db, settings)
+        invite, raw_token = await create_invite(
+            db,
+            email=args.email,
+            display_name=args.name or "",
+            slug=args.slug,
+            role=args.role,
+            created_by=ADMIN_USER_ID,
+            ttl_minutes=settings.invite_ttl_minutes,
+        )
+    finally:
+        await db.close()
+    print(f"Invite created for {invite['email']} (role={invite['role']}, expires={invite['expires_at']})")
+    print(f"Invite link path: /ui#invite={raw_token}")
+    print(f"Raw token (shown once): {raw_token}")
+    return 0
+
+
+async def _user_recover(args: argparse.Namespace) -> int:
+    settings = Settings()
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        await sync_admin_user_from_settings(db, settings)
+        user = await get_user_by_email(db, args.email)
+        if user is None:
+            print(f"User with email {args.email!r} not found.", file=sys.stderr)
+            return 1
+        invite, raw_token = await create_invite(
+            db,
+            email=user["email"],
+            display_name=user["display_name"],
+            target_user_id=user["id"],
+            created_by=ADMIN_USER_ID,
+            ttl_minutes=settings.invite_ttl_minutes,
+        )
+    finally:
+        await db.close()
+    print(f"Passkey enrollment/recovery invite created for {user['email']} (expires={invite['expires_at']})")
+    print(f"Open: /ui#invite={raw_token}")
+    print(f"Raw token (shown once): {raw_token}")
+    return 0
+
+
+async def _user_token_create(args: argparse.Namespace) -> int:
+    settings = Settings()
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        await sync_admin_user_from_settings(db, settings)
+        user = await get_user_by_email(db, args.email)
+        if user is None:
+            print(f"User with email {args.email!r} not found.", file=sys.stderr)
+            return 1
+        scopes = [s.strip() for s in args.scopes.split(",") if s.strip()]
+        meta, raw_token = await create_user_token(
+            db,
+            user_id=user["id"],
+            name=args.name,
+            scopes=scopes,
+            expires_days=args.expires_days,
+        )
+    finally:
+        await db.close()
+    print(f"Created token '{meta['name']}' for {user['email']} scopes={meta['scopes']}")
+    print(f"Token (shown once — stored SHA-256 hashed only): {raw_token}")
+    return 0
+
+
 async def _mail_sync() -> int:
     import httpx
 
@@ -310,6 +410,30 @@ def main(argv: list[str] | None = None) -> int:
     )
     upgrade_p.add_argument("--label", required=True)
     upgrade_p.set_defaults(func=lambda a: asyncio.run(_mail_upgrade_outlook(a)))
+
+    user_p = sub.add_parser("user", help="Manage multi-user accounts, passkey invites, and scoped tokens.")
+    user_sub = user_p.add_subparsers(dest="user_command", required=True)
+
+    u_list_p = user_sub.add_parser("list", help="List users and passkey/token counts.")
+    u_list_p.set_defaults(func=lambda _a: asyncio.run(_user_list()))
+
+    u_inv_p = user_sub.add_parser("invite", help="Create a 15-min single-use invite for a new user.")
+    u_inv_p.add_argument("--email", required=True)
+    u_inv_p.add_argument("--name", default="")
+    u_inv_p.add_argument("--slug")
+    u_inv_p.add_argument("--role", choices=["member", "admin"], default="member")
+    u_inv_p.set_defaults(func=lambda a: asyncio.run(_user_invite(a)))
+
+    u_rec_p = user_sub.add_parser("recover", help="Create a 15-min passkey enrollment/recovery link.")
+    u_rec_p.add_argument("--email", required=True)
+    u_rec_p.set_defaults(func=lambda a: asyncio.run(_user_recover(a)))
+
+    u_tok_p = user_sub.add_parser("token-create", help="Mint a SHA-256 hashed scoped PAT for a user.")
+    u_tok_p.add_argument("--email", required=True)
+    u_tok_p.add_argument("--name", required=True)
+    u_tok_p.add_argument("--scopes", default="mcp,mail:read,chat")
+    u_tok_p.add_argument("--expires-days", type=int)
+    u_tok_p.set_defaults(func=lambda a: asyncio.run(_user_token_create(a)))
 
     up_p = sub.add_parser("up", help="Start Ollama (llm-ctl), Atrium, and Tailscale Serve.")
     up_p.add_argument("--profile", choices=["max", "balanced", "safe"], help="llm-ctl profile.")

@@ -67,7 +67,7 @@
           <span id="healthLabel">Checking…</span>
         </button>
         <button id="themeBtn" class="btn btn-sm" type="button" title="Switch Theme">Auto</button>
-        <button id="tokenBtn" class="btn btn-sm" type="button" title="Bearer Token Settings">Token</button>
+        <button id="tokenBtn" class="btn btn-sm" type="button" title="Account, Passkeys &amp; Tokens">Account</button>
       </div>
     </header>
 
@@ -175,20 +175,104 @@
     </main>
   </div>
 
-  <!-- Token Settings Modal -->
+  <!-- Passkey Sign-In / Invite Onboarding Overlay -->
+  <div id="authOverlay" class="auth-overlay" hidden>
+    <div class="auth-card">
+      <div class="auth-brand">
+        <img class="brand-logo" src="/static/icon.svg" alt="Atrium" />
+        <div>
+          <h2 id="authTitle" style="margin:0;font-size:20px;">Sign in to Atrium</h2>
+          <div id="authSubtitle" class="muted" style="font-size:12px;">Passwordless · Passkey protected</div>
+        </div>
+      </div>
+
+      <!-- Standard Passkey Login View -->
+      <div id="authLoginView" class="modal-body">
+        <input id="loginEmailInput" class="input" type="email" autocomplete="username webauthn" placeholder="Email (optional hint)" />
+        <button id="passkeyLoginBtn" class="btn btn-peach" type="button">Sign in with Passkey</button>
+        <button id="toggleLegacyTokenBtn" class="btn btn-ghost btn-sm" type="button">Use API Token instead</button>
+        <div id="legacyTokenBox" class="modal-body" hidden>
+          <input id="loginTokenInput" class="input mono" type="password" autocomplete="new-password" placeholder="atr_…" />
+          <button id="loginTokenSaveBtn" class="btn btn-primary btn-sm" type="button">Connect with Token</button>
+        </div>
+        <div id="authErrorBox" class="account-error-box" hidden></div>
+      </div>
+
+      <!-- Invite / Recovery Passkey Creation View -->
+      <div id="authInviteView" class="modal-body" hidden>
+        <div id="inviteInfoTile" class="kv-tile"></div>
+        <label class="draft-field-label">Device Name
+          <input id="inviteDeviceName" class="input" type="text" placeholder="e.g. MacBook Touch ID or iPhone" />
+        </label>
+        <button id="inviteCreatePasskeyBtn" class="btn btn-peach" type="button">Create Your Passkey</button>
+        <button id="inviteCancelBtn" class="btn btn-ghost btn-sm" type="button">Back to Sign In</button>
+        <div id="inviteErrorBox" class="account-error-box" hidden></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Account Modal (Profile, Passkeys, Scoped PATs, Sessions & Admin Invites) -->
   <div id="tokenModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="tokenModalTitle" hidden>
-    <div class="modal-card">
+    <div class="modal-card modal-wide">
       <div class="modal-head">
-        <h2 id="tokenModalTitle">Atrium Bearer Token</h2>
+        <h2 id="tokenModalTitle">Account</h2>
         <button id="tokenModalClose" class="btn btn-ghost btn-sm" type="button" aria-label="Close">&times;</button>
       </div>
       <div class="modal-body">
-        <p id="tokenModalHint" style="margin:0;">Enter your Atrium API Bearer token. Stored locally in your browser (<code>atrium_token</code>).</p>
-        <input id="tokenInput" class="input mono" type="password" autocomplete="new-password" placeholder="atr_…" />
+        <div id="accountProfileTile" class="kv-tile"></div>
+
+        <div class="section-heading">
+          <h2>Passkeys</h2>
+          <button id="addPasskeyBtn" class="btn btn-sm btn-peach" type="button">+ Add Device</button>
+        </div>
+        <div id="accountPasskeysList" class="sr-list"></div>
+
+        <div class="section-heading">
+          <h2>API / MCP Tokens</h2>
+        </div>
+        <div class="draft-gen-row">
+          <input id="newTokenNameInput" class="input" type="text" placeholder="Token name (e.g. pi-agent)" />
+          <button id="createPatBtn" class="btn btn-sm btn-primary" type="button">Create Token</button>
+        </div>
+        <div class="scope-row">
+          <label class="always-sender-toggle"><input type="checkbox" class="pat-scope" value="mcp" checked /><span>mcp</span></label>
+          <label class="always-sender-toggle"><input type="checkbox" class="pat-scope" value="mail:read" checked /><span>mail:read</span></label>
+          <label class="always-sender-toggle"><input type="checkbox" class="pat-scope" value="mail:write" /><span>mail:write</span></label>
+          <label class="always-sender-toggle"><input type="checkbox" class="pat-scope" value="chat" checked /><span>chat</span></label>
+        </div>
+        <div id="createdTokenSecretBox" class="account-secret-box" hidden></div>
+        <div id="accountTokensList" class="sr-list"></div>
+
+        <div class="section-heading">
+          <h2>Active Sessions</h2>
+        </div>
+        <div id="accountSessionsList" class="sr-list"></div>
+
+        <div id="adminSection" hidden>
+          <div class="section-heading" style="margin-top:6px;">
+            <h2>Admin — Users &amp; Invites</h2>
+          </div>
+          <div class="draft-gen-row" style="margin-top:6px;">
+            <input id="adminInviteEmail" class="input" type="email" placeholder="friend@example.com" />
+            <input id="adminInviteName" class="input" type="text" placeholder="Display name" />
+            <button id="adminCreateInviteBtn" class="btn btn-sm btn-peach" type="button">Invite</button>
+          </div>
+          <div id="adminInviteLinkBox" class="account-secret-box" style="margin-top:6px;" hidden></div>
+          <div id="adminUsersList" class="sr-list" style="margin-top:6px;"></div>
+        </div>
+
+        <details class="json-details">
+          <summary>Advanced: Local Bearer Token</summary>
+          <div class="modal-body" style="padding-top:6px;">
+            <p id="tokenModalHint" style="margin:0;font-size:12px;">Optional override stored in browser localStorage (<code>atrium_token</code>).</p>
+            <input id="tokenInput" class="input mono" type="password" autocomplete="new-password" placeholder="atr_…" />
+            <button id="tokenSaveBtn" class="btn btn-sm" type="button">Save Local Token</button>
+          </div>
+        </details>
       </div>
       <div class="modal-actions">
-        <button id="tokenClearBtn" class="btn btn-danger" type="button">Sign Out / Clear</button>
-        <button id="tokenSaveBtn" class="btn btn-primary" type="button">Save Token</button>
+        <button id="tokenClearBtn" class="btn btn-danger" type="button">Sign Out</button>
+        <button id="accountDoneBtn" class="btn btn-primary" type="button">Done</button>
       </div>
     </div>
   </div>

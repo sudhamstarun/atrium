@@ -13,14 +13,15 @@ from fastapi.staticfiles import StaticFiles
 from starlette.routing import Route
 
 from atrium import __version__
-from atrium.api import approvals, audit, chat, conversations, health, jobs, tools, ui
+from atrium.api import approvals, audit, auth, chat, conversations, health, jobs, tools, ui
 from atrium.config import Settings
+from atrium.core.auth import sync_admin_user_from_settings
 from atrium.core.db import Database
 from atrium.core.llm import LLMClient
 from atrium.core.registry import AtriumModule, ModuleRegistry, ResourceDef
 from atrium.core.scheduler import Scheduler
 from atrium.core.secrets import SecretStore, build_secret_store
-from atrium.core.security import BearerAuthMiddleware, load_api_token
+from atrium.core.security import AuthMiddleware, load_api_token
 from atrium.mcp.server import build_mcp_http_app
 from atrium.modules.mail.module import MailModule, ProviderFactory
 from atrium.modules.system import SystemModule
@@ -44,6 +45,7 @@ def create_app(
         started_at = time.monotonic()
         db = Database(cfg.db_path)
         await db.connect()
+        await sync_admin_user_from_settings(db, cfg)
 
         secrets = secret_store or build_secret_store(cfg)
 
@@ -132,14 +134,17 @@ def create_app(
         lifespan=lifespan,
     )
     app.add_middleware(
-        BearerAuthMiddleware,
+        AuthMiddleware,
         protected_prefixes=("/v1", "/mcp"),
         tailscale_auth_enabled=cfg.tailscale_auth_enabled,
         tailscale_allowed_logins=cfg.tailscale_allowed_logins,
+        session_cookie_name=cfg.session_cookie_name,
+        webauthn_origins=cfg.webauthn_origins,
     )
     app.mount("/static", StaticFiles(directory=str(ui.STATIC_DIR)), name="static")
 
     app.include_router(health.router)
+    app.include_router(auth.router)
     app.include_router(chat.router)
     app.include_router(conversations.router)
     app.include_router(tools.router)

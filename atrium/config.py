@@ -46,6 +46,18 @@ class Settings(BaseSettings):
     keyring_enabled: bool = True
     api_token: str | None = None
 
+    # Multi-user identity, Passkeys (WebAuthn), and HttpOnly session cookies
+    admin_email: str = "admin@example.com"
+    admin_display_name: str = "Tarun"
+    webauthn_rp_id: str = "localhost"
+    webauthn_rp_name: str = "Atrium"
+    webauthn_origins: str = "http://127.0.0.1:8000,http://localhost:8000"
+    session_cookie_name: str = "atrium_session"
+    session_ttl_days: int = Field(default=30, ge=1, le=365)
+    session_cookie_secure: bool = True
+    invite_ttl_minutes: int = Field(default=15, ge=1, le=1440)
+    webauthn_challenge_ttl_seconds: int = Field(default=300, ge=30, le=900)
+
     # Optional Tailscale Serve identity header trust for /v1/* & /health (never /mcp).
     # Only honored when arriving over loopback from `tailscale serve` without an Authorization header.
     tailscale_auth_enabled: bool = False

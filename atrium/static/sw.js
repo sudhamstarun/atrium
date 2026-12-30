@@ -3,7 +3,7 @@
  * ALL /v1/*, /mcp*, and /health requests are strictly network-only.
  */
 
-const CACHE_NAME = "atrium-shell-v2";
+const CACHE_NAME = "atrium-shell-v3";
 const SHELL_ASSETS = [
   "/ui",
   "/manifest.json",
@@ -20,6 +20,8 @@ function isSensitivePath(pathname) {
   return (
     pathname.startsWith("/v1/") ||
     pathname === "/v1" ||
+    pathname.startsWith("/auth/") ||
+    pathname === "/auth" ||
     pathname.startsWith("/mcp") ||
     pathname === "/health" ||
     pathname.startsWith("/health/")
