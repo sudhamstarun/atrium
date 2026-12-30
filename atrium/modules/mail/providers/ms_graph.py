@@ -18,17 +18,26 @@ import msal
 
 from atrium.core.secrets import SecretStore, SecretStoreError
 from atrium.modules.mail.providers.base import (
+    DraftResult,
     FetchResult,
+    FilingAction,
+    FilingResult,
     MailProviderError,
     RawMessage,
     clean_and_truncate,
+    detect_bulk_headers,
+    extract_https_unsubscribe,
     make_snippet,
+    parse_sender_identity,
 )
 
 logger = logging.getLogger(__name__)
 
-# HARD GUARDRAIL: strictly read-only scope only.
+# HARD GUARDRAIL: default scope is strictly read-only.
+# Opt-in filing/drafting uses Mail.ReadWrite ONLY via `atrium mail upgrade-outlook`.
+# Send scopes and Graph HTTP DELETE calls are strictly forbidden.
 GRAPH_READ_ONLY_SCOPES: list[str] = ["Mail.Read"]
+GRAPH_FILING_SCOPES: list[str] = ["Mail.ReadWrite"]
 GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0"
 DELTA_ENDPOINT = f"{GRAPH_BASE_URL}/me/mailFolders/inbox/messages/delta"
 ADMIN_CONSENT_CODE = "AADSTS65001"
@@ -66,12 +75,14 @@ async def run_device_code_flow(
     tenant: str,
     label: str,
     secret_store: SecretStore,
+    scopes: list[str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Interactive OAuth2 Device Code Flow saving the MSAL token cache into 1Password."""
+    requested_scopes = list(scopes or GRAPH_READ_ONLY_SCOPES)
     cache = msal.SerializableTokenCache()
     app = _build_msal_app(client_id=client_id, tenant=tenant, token_cache=cache)
 
-    flow = await asyncio.to_thread(app.initiate_device_flow, scopes=GRAPH_READ_ONLY_SCOPES)
+    flow = await asyncio.to_thread(app.initiate_device_flow, scopes=requested_scopes)
     if "user_code" not in flow:
         raise MailProviderError(_format_msal_error(flow, tenant))
 
@@ -90,6 +101,23 @@ async def run_device_code_flow(
     return secret_ref, result
 
 
+async def run_upgrade_device_code_flow(
+    *,
+    client_id: str,
+    tenant: str,
+    label: str,
+    secret_store: SecretStore,
+) -> tuple[str, dict[str, Any]]:
+    """Opt-in Device Code re-auth requesting `Mail.ReadWrite` for filing/drafts (never sends)."""
+    return await run_device_code_flow(
+        client_id=client_id,
+        tenant=tenant,
+        label=label,
+        secret_store=secret_store,
+        scopes=GRAPH_FILING_SCOPES,
+    )
+
+
 def _format_sender(msg: dict[str, Any]) -> str:
     sender_obj = (msg.get("from") or {}).get("emailAddress") or {}
     name = (sender_obj.get("name") or "").strip()
@@ -97,6 +125,26 @@ def _format_sender(msg: dict[str, Any]) -> str:
     if name and address:
         return f"{name} <{address}>"
     return address or name or "(unknown sender)"
+
+
+def _extract_graph_headers(msg: dict[str, Any]) -> tuple[bool, str | None]:
+    raw_headers = msg.get("internetMessageHeaders") or []
+    hdr_map: dict[str, str] = {}
+    if isinstance(raw_headers, list):
+        for entry in raw_headers:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip().lower()
+            val = str(entry.get("value") or "").strip()
+            if name and val and name not in hdr_map:
+                hdr_map[name] = val
+    list_unsub = hdr_map.get("list-unsubscribe")
+    is_bulk = detect_bulk_headers(
+        list_unsubscribe=list_unsub,
+        precedence=hdr_map.get("precedence"),
+        auto_submitted=hdr_map.get("auto-submitted"),
+    )
+    return is_bulk, extract_https_unsubscribe(list_unsub)
 
 
 class MsGraphMailProvider:
@@ -111,6 +159,7 @@ class MsGraphMailProvider:
         client_id_ref: str,
         secret_store: SecretStore,
         tenant: str = "common",
+        graph_scope_mode: str = "read_only",
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.label = label
@@ -119,9 +168,11 @@ class MsGraphMailProvider:
         self.client_id_ref = client_id_ref
         self.secret_store = secret_store
         self.tenant = tenant
+        self.graph_scope_mode = graph_scope_mode
         self._transport = transport
 
-    async def _acquire_access_token(self) -> str:
+    async def _acquire_access_token(self, scopes: list[str] | None = None) -> str:
+        requested_scopes = list(scopes or GRAPH_READ_ONLY_SCOPES)
         try:
             client_id = await self.secret_store.get(self.client_id_ref)
             raw_cache = await self.secret_store.get(self.secret_ref)
@@ -154,7 +205,7 @@ class MsGraphMailProvider:
 
         result = await asyncio.to_thread(
             app.acquire_token_silent,
-            scopes=GRAPH_READ_ONLY_SCOPES,
+            scopes=requested_scopes,
             account=accounts[0],
         )
         if cache.has_state_changed:
@@ -196,7 +247,7 @@ class MsGraphMailProvider:
                 "%Y-%m-%dT%H:%M:%SZ"
             )
             flt = quote(f"receivedDateTime ge {since_iso}", safe="")
-            sel = "id,internetMessageId,subject,from,receivedDateTime,bodyPreview,body"
+            sel = "id,internetMessageId,subject,from,receivedDateTime,bodyPreview,body,internetMessageHeaders"
             next_url = f"{DELTA_ENDPOINT}?$filter={flt}&$select={sel}&$top={min(max_messages, 50)}"
 
         messages: list[RawMessage] = []
@@ -242,11 +293,19 @@ class MsGraphMailProvider:
                         max_chars=max_body_chars,
                     )
                     snippet = (item.get("bodyPreview") or "").strip() or make_snippet(body_text)
+                    formatted_sender = _format_sender(item)
+                    raw_addr = ((item.get("from") or {}).get("emailAddress") or {}).get("address") or ""
+                    sender_email, sender_domain = parse_sender_identity(raw_addr or formatted_sender)
+                    is_bulk, unsubscribe_url = _extract_graph_headers(item)
                     messages.append(
                         RawMessage(
                             external_id=msg_id,
                             internet_msg_id=item.get("internetMessageId"),
-                            sender=_format_sender(item),
+                            sender=formatted_sender,
+                            sender_email=sender_email,
+                            sender_domain=sender_domain,
+                            is_bulk=is_bulk,
+                            unsubscribe_url=unsubscribe_url,
                             subject=(item.get("subject") or "").strip() or "(no subject)",
                             body_text=body_text,
                             received_at=item.get("receivedDateTime"),
@@ -277,3 +336,150 @@ class MsGraphMailProvider:
         if new_next_link:
             new_cursor["next_link"] = new_next_link
         return FetchResult(messages=messages, cursor=new_cursor)
+
+    def _require_write_scope(self) -> None:
+        if self.graph_scope_mode != "read_write":
+            raise MailProviderError(
+                f"Outlook account {self.label!r} is in read-only mode (Mail.Read). "
+                f"Run `atrium mail upgrade-outlook --label {self.label}` to opt into Mail.ReadWrite "
+                "for filing and drafts."
+            )
+
+    async def _ensure_folder_id(
+        self,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        folder_name: str,
+        cached_ids: dict[str, str],
+    ) -> tuple[str, dict[str, str]]:
+        updated = dict(cached_ids)
+        if folder_name in updated and updated[folder_name]:
+            return updated[folder_name], updated
+
+        list_url = f"{GRAPH_BASE_URL}/me/mailFolders/msgfolderroot/childFolders?$top=100&$select=id,displayName"
+        resp = await client.get(list_url, headers=headers)
+        if resp.status_code >= 400:
+            raise MailProviderError(
+                f"Microsoft Graph list childFolders failed (HTTP {resp.status_code}): {resp.text[:300]}"
+            )
+        for folder in (resp.json().get("value") or []):
+            name = (folder.get("displayName") or "").strip()
+            fid = str(folder.get("id") or "")
+            if name and fid:
+                updated[name] = fid
+        if folder_name in updated:
+            return updated[folder_name], updated
+
+        create_url = f"{GRAPH_BASE_URL}/me/mailFolders"
+        c_resp = await client.post(create_url, headers=headers, json={"displayName": folder_name})
+        if c_resp.status_code >= 400:
+            raise MailProviderError(
+                f"Microsoft Graph create folder {folder_name!r} failed "
+                f"(HTTP {c_resp.status_code}): {c_resp.text[:300]}"
+            )
+        new_folder_id = str(c_resp.json().get("id") or "")
+        if not new_folder_id:
+            raise MailProviderError(f"Microsoft Graph returned empty folder id for {folder_name!r}.")
+        updated[folder_name] = new_folder_id
+        return new_folder_id, updated
+
+    async def apply_filing(
+        self,
+        *,
+        external_id: str,
+        action: FilingAction,
+        expected_uidvalidity: int | None = None,
+        folder_ids: dict[str, str] | None = None,
+    ) -> FilingResult:
+        del expected_uidvalidity  # IMAP only
+        self._require_write_scope()
+        access_token = await self._acquire_access_token(scopes=GRAPH_FILING_SCOPES)
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        category_tag = action.folder_name.replace(" - ", ": ")
+        patch_payload: dict[str, Any] = {"categories": [category_tag]}
+        if action.mark_read:
+            patch_payload["isRead"] = True
+
+        updated_folder_ids: dict[str, str] | None = None
+        moved_external_id: str | None = None
+        async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
+            msg_url = f"{GRAPH_BASE_URL}/me/messages/{quote(external_id, safe='')}"
+            p_resp = await client.patch(msg_url, headers=headers, json=patch_payload)
+            if p_resp.status_code >= 400:
+                raise MailProviderError(
+                    f"Microsoft Graph PATCH message failed (HTTP {p_resp.status_code}): {p_resp.text[:300]}"
+                )
+
+            if action.archive_from_inbox:
+                dest_id, updated_folder_ids = await self._ensure_folder_id(
+                    client,
+                    headers,
+                    action.folder_name,
+                    dict(folder_ids or {}),
+                )
+                move_url = f"{msg_url}/move"
+                m_resp = await client.post(move_url, headers=headers, json={"destinationId": dest_id})
+                if m_resp.status_code >= 400:
+                    raise MailProviderError(
+                        f"Microsoft Graph move failed (HTTP {m_resp.status_code}): {m_resp.text[:300]}"
+                    )
+                try:
+                    moved_payload = m_resp.json()
+                    if isinstance(moved_payload, dict) and moved_payload.get("id"):
+                        moved_external_id = str(moved_payload["id"])
+                except ValueError:
+                    moved_external_id = None
+
+        return FilingResult(
+            status=action.next_status,
+            folder_ids=updated_folder_ids,
+            moved_external_id=moved_external_id,
+        )
+
+    async def create_draft(
+        self,
+        *,
+        external_id: str,
+        to_address: str,
+        subject: str,
+        body_text: str,
+        in_reply_to: str | None = None,
+        references: str | None = None,
+    ) -> DraftResult:
+        del to_address, in_reply_to, references  # Graph createReply preserves thread recipients
+        self._require_write_scope()
+        access_token = await self._acquire_access_token(scopes=GRAPH_FILING_SCOPES)
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
+            reply_url = f"{GRAPH_BASE_URL}/me/messages/{quote(external_id, safe='')}/createReply"
+            r_resp = await client.post(reply_url, headers=headers, json={})
+            if r_resp.status_code >= 400:
+                raise MailProviderError(
+                    f"Microsoft Graph createReply failed (HTTP {r_resp.status_code}): {r_resp.text[:300]}"
+                )
+            draft_id = str(r_resp.json().get("id") or "")
+            if not draft_id:
+                raise MailProviderError("Microsoft Graph createReply returned empty draft id.")
+
+            patch_url = f"{GRAPH_BASE_URL}/me/messages/{quote(draft_id, safe='')}"
+            p_resp = await client.patch(
+                patch_url,
+                headers=headers,
+                json={
+                    "subject": subject,
+                    "body": {"contentType": "Text", "content": body_text},
+                },
+            )
+            if p_resp.status_code >= 400:
+                raise MailProviderError(
+                    f"Microsoft Graph draft PATCH failed (HTTP {p_resp.status_code}): {p_resp.text[:300]}"
+                )
+            return DraftResult(provider_draft_id=draft_id)

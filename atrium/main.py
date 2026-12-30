@@ -73,6 +73,7 @@ def create_app(
                     secret_store=secrets,
                     settings=cfg,
                     scheduler_getter=lambda: scheduler_ref[0],
+                    llm_getter=lambda: llm,
                     provider_factory=mail_provider_factory,
                 )
             )

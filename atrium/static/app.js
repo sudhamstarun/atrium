@@ -18,13 +18,11 @@ import { renderMarkdown } from "/static/markdown.js";
 
 const CATEGORIES = [
   { key: "", label: "All", cls: "cat-all" },
-  { key: "urgent", label: "Urgent", cls: "cat-urgent" },
-  { key: "action_needed", label: "Action Needed", cls: "cat-action_needed" },
-  { key: "finance", label: "Finance", cls: "cat-finance" },
-  { key: "deliveries", label: "Deliveries", cls: "cat-deliveries" },
-  { key: "subscriptions", label: "Subscriptions", cls: "cat-subscriptions" },
+  { key: "needs_attention", label: "Needs Attention", cls: "cat-needs_attention" },
+  { key: "security_otp", label: "Security / OTP", cls: "cat-security_otp" },
+  { key: "paper_trail", label: "Paper Trail", cls: "cat-paper_trail" },
+  { key: "reading", label: "Reading", cls: "cat-reading" },
   { key: "noise", label: "Noise", cls: "cat-noise" },
-  { key: "uncategorized", label: "Uncategorized", cls: "cat-uncategorized" },
 ];
 
 const EDITABLE_CATEGORIES = CATEGORIES.filter((c) => c.key !== "");
@@ -61,6 +59,14 @@ const state = {
     syncPollTimer: null,
     searchTimer: null,
     loaded: false,
+    sendersRulesOpen: false,
+    senders: [],
+    rules: [],
+    alwaysSenderIds: new Set(),
+  },
+  draft: {
+    item: null,
+    current: null,
   },
   jobs: {
     registered: [],
@@ -99,6 +105,11 @@ const ui = {
   mailSearch: $("mailSearch"),
   mailAccountFilter: $("mailAccountFilter"),
   mailShowDismissed: $("mailShowDismissed"),
+  sendersRulesBtn: $("sendersRulesBtn"),
+  sendersRulesPanel: $("sendersRulesPanel"),
+  srRefreshBtn: $("srRefreshBtn"),
+  noisySendersList: $("noisySendersList"),
+  mailRulesList: $("mailRulesList"),
   syncNowBtn: $("syncNowBtn"),
   categoryChips: $("categoryChips"),
   bulkBar: $("bulkBar"),
@@ -139,6 +150,19 @@ const ui = {
   statusModalBody: $("statusModalBody"),
   statusRefreshBtn: $("statusRefreshBtn"),
   statusDoneBtn: $("statusDoneBtn"),
+
+  draftModal: $("draftModal"),
+  draftModalClose: $("draftModalClose"),
+  draftContext: $("draftContext"),
+  draftInstructions: $("draftInstructions"),
+  draftGenerateBtn: $("draftGenerateBtn"),
+  draftStatusRow: $("draftStatusRow"),
+  draftToInput: $("draftToInput"),
+  draftSubjectInput: $("draftSubjectInput"),
+  draftBodyInput: $("draftBodyInput"),
+  draftCancelBtn: $("draftCancelBtn"),
+  draftSaveLocalBtn: $("draftSaveLocalBtn"),
+  draftPushBtn: $("draftPushBtn"),
 
   confirmModal: $("confirmModal"),
   confirmModalTitle: $("confirmModalTitle"),
@@ -455,8 +479,24 @@ function renderInbox() {
   const byCat = (summary && summary.by_category) || {};
   const total = summary ? summary.total || 0 : 0;
 
-  // Account health strip
+  // Account health strip + active filing mode pill
   clearEl(ui.accountStrip);
+  if (summary && summary.filing_mode) {
+    const modeLabel = {
+      shadow: "Shadow (preview)",
+      label_only: "Label Only",
+      auto_file: "Auto-File",
+    }[summary.filing_mode] || summary.filing_mode;
+    ui.accountStrip.appendChild(
+      el(
+        "span",
+        { className: "account-pill", title: "ATRIUM_MAIL_FILING_MODE" },
+        el("span", { className: `dot ${summary.filing_mode === "auto_file" ? "ok" : summary.filing_mode === "label_only" ? "degraded" : ""}` }),
+        el("span", { className: "account-pill-label", text: "Filing" }),
+        el("span", { text: modeLabel })
+      )
+    );
+  }
   for (const acct of accounts) {
     const hasErr = Boolean(acct.last_error);
     const pill = el(
@@ -570,16 +610,52 @@ function renderAccountErrorPanel(accounts) {
   ui.accountErrorPanel.hidden = false;
 }
 
+function buildFilingBadge(item) {
+  const st = item.filing_status || "pending";
+  if (st === "shadow") return el("span", { className: "badge", text: "Shadow" });
+  if (st === "labeled") return el("span", { className: "badge badge-blue", text: "Labeled" });
+  if (st === "filed") return el("span", { className: "badge badge-ok", text: "Filed" });
+  if (st === "error") {
+    return el("span", {
+      className: "badge badge-err",
+      text: "Filing Error",
+      title: item.filing_error || "Filing failed",
+    });
+  }
+  if (st === "pending_expiry") {
+    const expiryMin = Number((state.mail.summary && state.mail.summary.otp_expiry_minutes) || 15);
+    const recTs = Date.parse(item.received_at || item.triaged_at || "");
+    if (!Number.isNaN(recTs)) {
+      const remMin = Math.max(0, Math.ceil((recTs + expiryMin * 60000 - Date.now()) / 60000));
+      return el("span", {
+        className: "badge badge-warn",
+        text: remMin > 0 ? `Expires in ${remMin}m` : "Expiry queued",
+      });
+    }
+    return el("span", { className: "badge badge-warn", text: "OTP Timer" });
+  }
+  if (st === "skipped") return el("span", { className: "badge", text: "Local" });
+  return null;
+}
+
 function buildMailCard(item) {
-  const catKey = item.category || "uncategorized";
+  const catKey = item.category || "needs_attention";
   const isExpanded = state.mail.expandedIds.has(item.id);
   const urg = Number(item.urgency || 1);
+  const filingBadge = buildFilingBadge(item);
+  const isRule = item.model_used === "rule" || Boolean(item.rule_id);
+  const conf = item.confidence !== undefined && item.confidence !== null ? Number(item.confidence) : null;
 
   const metaTop = el(
     "div",
     { className: "mail-meta-top" },
     el("span", { className: `badge badge-urg-${Math.min(5, Math.max(1, urg))}`, text: `U${urg}` }),
     el("span", { className: "badge badge-cat", text: catKey.replaceAll("_", " ") }),
+    filingBadge,
+    isRule ? el("span", { className: "badge badge-mauve", text: "Rule" }) : null,
+    !isRule && conf !== null && conf < 0.8
+      ? el("span", { className: "badge badge-warn", text: `Low conf ${Math.round(conf * 100)}%` })
+      : null,
     item.account_label ? el("span", { className: "badge badge-acct", text: item.account_label }) : null,
     item.dismissed ? el("span", { className: "badge", text: "Dismissed" }) : null,
     el("span", { className: "mail-time", text: relativeTime(item.received_at || item.triaged_at) })
@@ -609,6 +685,21 @@ function buildMailCard(item) {
     ? el("p", { className: "mail-snippet", text: item.snippet || "(no snippet available)" })
     : null;
 
+  const alwaysCheckbox = el("input", {
+    type: "checkbox",
+    checked: state.mail.alwaysSenderIds.has(item.id),
+    onChange: (e) => {
+      if (e.target.checked) state.mail.alwaysSenderIds.add(item.id);
+      else state.mail.alwaysSenderIds.delete(item.id);
+    },
+  });
+  const alwaysLabel = el(
+    "label",
+    { className: "always-sender-toggle", title: "Create a deterministic sender rule when recategorizing" },
+    alwaysCheckbox,
+    el("span", { text: "Always for sender" })
+  );
+
   const recatSelect = el(
     "select",
     {
@@ -616,15 +707,22 @@ function buildMailCard(item) {
       "aria-label": "Recategorize email locally",
       onChange: async (e) => {
         const nextCategory = e.target.value;
-        if (nextCategory === catKey) return;
+        if (nextCategory === catKey && !alwaysCheckbox.checked) return;
+        const applyToSender = alwaysCheckbox.checked;
         e.target.disabled = true;
         try {
-          await apiFetch(`/v1/mail/items/${encodeURIComponent(item.id)}/category`, {
+          const res = await apiFetch(`/v1/mail/items/${encodeURIComponent(item.id)}/category`, {
             method: "POST",
-            body: { category: nextCategory },
+            body: { category: nextCategory, apply_to_sender: applyToSender },
           });
-          toast(`Moved to ${nextCategory.replaceAll("_", " ")} (local).`, "ok");
+          state.mail.alwaysSenderIds.delete(item.id);
+          if (res.rule) {
+            toast(`Rule saved: ${res.rule.pattern} → ${nextCategory.replaceAll("_", " ")}.`, "ok");
+          } else {
+            toast(`Moved to ${nextCategory.replaceAll("_", " ")} (local).`, "ok");
+          }
           await loadInbox();
+          if (state.mail.sendersRulesOpen) await loadSendersAndRules();
         } catch (err) {
           toast(`Recategorize failed: ${err.message}`, "err");
           e.target.value = catKey;
@@ -636,6 +734,15 @@ function buildMailCard(item) {
       el("option", { value: c.key, text: c.label, selected: c.key === catKey })
     )
   );
+
+  const draftBtn = catKey === "needs_attention"
+    ? el("button", {
+        type: "button",
+        className: "btn btn-sm",
+        text: "Draft Reply",
+        onClick: () => openDraftModal(item),
+      })
+    : null;
 
   const toggleDismissBtn = el("button", {
     type: "button",
@@ -675,8 +782,289 @@ function buildMailCard(item) {
     headerBtn,
     actionHint,
     snippetBox,
-    el("div", { className: "mail-card-actions" }, recatSelect, expandHintBtn, el("span", { className: "spacer" }), toggleDismissBtn)
+    el(
+      "div",
+      { className: "mail-card-actions" },
+      recatSelect,
+      alwaysLabel,
+      draftBtn,
+      expandHintBtn,
+      el("span", { className: "spacer" }),
+      toggleDismissBtn
+    )
   );
+}
+
+// ---------- Senders & Rules Panel ----------
+
+async function toggleSendersRules() {
+  state.mail.sendersRulesOpen = !state.mail.sendersRulesOpen;
+  ui.sendersRulesPanel.hidden = !state.mail.sendersRulesOpen;
+  ui.sendersRulesBtn.setAttribute("aria-expanded", state.mail.sendersRulesOpen ? "true" : "false");
+  if (state.mail.sendersRulesOpen) {
+    await loadSendersAndRules();
+  }
+}
+
+async function loadSendersAndRules() {
+  if (!getToken()) return;
+  try {
+    const [sendersResp, rulesResp] = await Promise.all([
+      apiFetch("/v1/mail/senders?category=noise&limit=30"),
+      apiFetch("/v1/mail/rules"),
+    ]);
+    state.mail.senders = sendersResp.senders || [];
+    state.mail.rules = rulesResp.rules || [];
+    renderSendersAndRules();
+  } catch (err) {
+    toast(`Could not load senders/rules: ${err.message}`, "err");
+  }
+}
+
+function renderSendersAndRules() {
+  clearEl(ui.noisySendersList);
+  if (state.mail.senders.length === 0) {
+    ui.noisySendersList.appendChild(
+      el("div", { className: "muted", style: "font-size:12px;", text: "No noisy senders yet." })
+    );
+  } else {
+    for (const s of state.mail.senders) {
+      const safeUnsub =
+        typeof s.unsubscribe_url === "string" && s.unsubscribe_url.toLowerCase().startsWith("https://")
+          ? s.unsubscribe_url
+          : null;
+      const unsubLink = safeUnsub
+        ? el("a", {
+            className: "btn btn-ghost btn-sm link-btn",
+            href: safeUnsub,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            text: "Unsubscribe",
+          })
+        : null;
+
+      const silenceBtn = s.has_rule
+        ? el("span", { className: "badge badge-ok", text: `Rule: ${s.rule_category}` })
+        : el("button", {
+            type: "button",
+            className: "btn btn-danger btn-sm",
+            text: "Silence Forever",
+            onClick: async (e) => {
+              e.target.disabled = true;
+              try {
+                await apiFetch("/v1/mail/rules", {
+                  method: "POST",
+                  body: {
+                    match_type: "sender_email",
+                    pattern: s.sender_email,
+                    category: "noise",
+                    source: "pwa",
+                  },
+                });
+                toast(`Silenced ${s.sender_email}.`, "ok");
+                await loadSendersAndRules();
+              } catch (err) {
+                toast(`Failed: ${err.message}`, "err");
+                e.target.disabled = false;
+              }
+            },
+          });
+
+      ui.noisySendersList.appendChild(
+        el(
+          "div",
+          { className: "sr-row" },
+          el(
+            "div",
+            { className: "sr-row-main" },
+            el("div", { className: "sr-row-title", text: s.sender_email }),
+            el(
+              "div",
+              { className: "sr-row-meta" },
+              el("span", { text: `${s.count} email${s.count === 1 ? "" : "s"}` }),
+              s.last_seen_at ? el("span", { text: `· ${relativeTime(s.last_seen_at)}` }) : null
+            )
+          ),
+          el("div", { className: "sr-row-actions" }, unsubLink, silenceBtn)
+        )
+      );
+    }
+  }
+
+  clearEl(ui.mailRulesList);
+  if (state.mail.rules.length === 0) {
+    ui.mailRulesList.appendChild(
+      el("div", { className: "muted", style: "font-size:12px;", text: "No rules configured yet." })
+    );
+  } else {
+    for (const r of state.mail.rules) {
+      ui.mailRulesList.appendChild(
+        el(
+          "div",
+          { className: "sr-row" },
+          el(
+            "div",
+            { className: "sr-row-main" },
+            el("div", { className: "sr-row-title mono", text: r.pattern }),
+            el(
+              "div",
+              { className: "sr-row-meta" },
+              el("span", { className: "badge", text: r.match_type.replaceAll("_", " ") }),
+              el("span", { className: `badge badge-cat cat-${r.category}`, text: r.category.replaceAll("_", " ") }),
+              el("span", { text: `${r.hit_count} hit${r.hit_count === 1 ? "" : "s"}` })
+            )
+          ),
+          el(
+            "div",
+            { className: "sr-row-actions" },
+            el("button", {
+              type: "button",
+              className: "btn btn-ghost btn-sm",
+              text: "Delete",
+              onClick: async (e) => {
+                e.target.disabled = true;
+                try {
+                  await apiFetch(`/v1/mail/rules/${encodeURIComponent(r.id)}`, {
+                    method: "DELETE",
+                  });
+                  toast(`Deleted rule for ${r.pattern}.`, "ok");
+                  await loadSendersAndRules();
+                } catch (err) {
+                  toast(`Delete failed: ${err.message}`, "err");
+                  e.target.disabled = false;
+                }
+              },
+            })
+          )
+        )
+      );
+    }
+  }
+}
+
+// ---------- Draft Reply Modal ----------
+
+function syncDraftModalControls() {
+  const hasDraft = Boolean(state.draft.current);
+  ui.draftSaveLocalBtn.disabled = !hasDraft;
+  ui.draftPushBtn.disabled = !hasDraft;
+  clearEl(ui.draftStatusRow);
+  if (!hasDraft) {
+    ui.draftStatusRow.hidden = true;
+    return;
+  }
+  const d = state.draft.current;
+  ui.draftStatusRow.hidden = false;
+  ui.draftStatusRow.appendChild(
+    el("span", {
+      className: `badge ${d.status === "pushed" ? "badge-ok" : d.status === "failed" ? "badge-err" : "badge-blue"}`,
+      text: `Status: ${d.status}`,
+    })
+  );
+  if (d.model_used) {
+    ui.draftStatusRow.appendChild(el("span", { className: "badge", text: d.model_used }));
+  }
+  if (d.error) {
+    ui.draftStatusRow.appendChild(el("span", { className: "badge badge-err", text: d.error }));
+  }
+}
+
+async function openDraftModal(item) {
+  state.draft.item = item;
+  state.draft.current = null;
+  ui.draftInstructions.value = "";
+  ui.draftToInput.value = item.sender_email || item.sender || "";
+  const subj = item.subject || "(no subject)";
+  ui.draftSubjectInput.value = subj.toLowerCase().startsWith("re:") ? subj : `Re: ${subj}`;
+  ui.draftBodyInput.value = "";
+  clearEl(ui.draftContext);
+  ui.draftContext.appendChild(el("div", { className: "kv-label", text: "Replying to" }));
+  ui.draftContext.appendChild(el("div", { className: "kv-value", text: subj }));
+  ui.draftContext.appendChild(el("div", { className: "muted", style: "font-size:12px;", text: item.sender || "" }));
+  syncDraftModalControls();
+  ui.draftModal.hidden = false;
+
+  try {
+    const resp = await apiFetch(`/v1/mail/drafts?item_id=${encodeURIComponent(item.id)}&limit=1`);
+    const latest = (resp.drafts || [])[0];
+    if (latest && state.draft.item && state.draft.item.id === item.id) {
+      state.draft.current = latest;
+      ui.draftToInput.value = latest.to_address || ui.draftToInput.value;
+      ui.draftSubjectInput.value = latest.subject || ui.draftSubjectInput.value;
+      ui.draftBodyInput.value = latest.body_text || "";
+      syncDraftModalControls();
+    }
+  } catch {
+    // Non-fatal: user can generate a fresh draft.
+  }
+}
+
+async function generateDraftForModal() {
+  if (!state.draft.item) return;
+  ui.draftGenerateBtn.disabled = true;
+  ui.draftGenerateBtn.textContent = "Drafting…";
+  try {
+    const resp = await apiFetch(`/v1/mail/items/${encodeURIComponent(state.draft.item.id)}/draft`, {
+      method: "POST",
+      body: { instructions: ui.draftInstructions.value.trim() || null },
+    });
+    const d = resp.draft;
+    state.draft.current = d;
+    ui.draftToInput.value = d.to_address || "";
+    ui.draftSubjectInput.value = d.subject || "";
+    ui.draftBodyInput.value = d.body_text || "";
+    syncDraftModalControls();
+    toast("Draft generated locally.", "ok");
+  } catch (err) {
+    toast(`Draft generation failed: ${err.message}`, "err");
+  } finally {
+    ui.draftGenerateBtn.disabled = false;
+    ui.draftGenerateBtn.textContent = "Generate";
+  }
+}
+
+async function saveDraftEdits() {
+  if (!state.draft.current) return null;
+  const resp = await apiFetch(`/v1/mail/drafts/${encodeURIComponent(state.draft.current.id)}`, {
+    method: "PATCH",
+    body: {
+      to_address: ui.draftToInput.value.trim(),
+      subject: ui.draftSubjectInput.value.trim(),
+      body_text: ui.draftBodyInput.value,
+    },
+  });
+  state.draft.current = resp.draft;
+  syncDraftModalControls();
+  return resp.draft;
+}
+
+async function pushDraftToMail() {
+  if (!state.draft.current) return;
+  ui.draftPushBtn.disabled = true;
+  ui.draftPushBtn.textContent = "Saving…";
+  try {
+    await saveDraftEdits();
+    const resp = await apiFetch(`/v1/mail/drafts/${encodeURIComponent(state.draft.current.id)}/push`, {
+      method: "POST",
+    });
+    state.draft.current = resp.draft;
+    syncDraftModalControls();
+    toast("Saved to Mail Drafts (not sent).", "ok");
+  } catch (err) {
+    toast(`Save to Drafts failed: ${err.message}`, "err");
+    try {
+      const check = await apiFetch(`/v1/mail/drafts?item_id=${encodeURIComponent(state.draft.item.id)}&limit=1`);
+      if (check.drafts && check.drafts[0]) {
+        state.draft.current = check.drafts[0];
+        syncDraftModalControls();
+      }
+    } catch {
+      // Ignore refresh error
+    }
+  } finally {
+    ui.draftPushBtn.textContent = "Save to Mail Drafts";
+    syncDraftModalControls();
+  }
 }
 
 async function handleBulkDismiss(catLabel, countForFilter) {
@@ -1369,7 +1757,7 @@ function bindEvents() {
   ui.confirmCancelBtn.addEventListener("click", () => closeConfirm(false));
   ui.confirmOkBtn.addEventListener("click", () => closeConfirm(true));
 
-  for (const backdrop of [ui.tokenModal, ui.statusModal, ui.confirmModal]) {
+  for (const backdrop of [ui.tokenModal, ui.statusModal, ui.draftModal, ui.confirmModal]) {
     backdrop.addEventListener("click", (e) => {
       if (e.target !== backdrop) return;
       if (backdrop === ui.confirmModal) closeConfirm(false);
@@ -1380,10 +1768,25 @@ function bindEvents() {
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
     if (!ui.confirmModal.hidden) closeConfirm(false);
+    else if (!ui.draftModal.hidden) ui.draftModal.hidden = true;
     else if (!ui.tokenModal.hidden) closeTokenModal();
     else if (!ui.statusModal.hidden) ui.statusModal.hidden = true;
     else closeDrawer();
   });
+
+  // Draft Reply Modal controls
+  ui.draftModalClose.addEventListener("click", () => { ui.draftModal.hidden = true; });
+  ui.draftCancelBtn.addEventListener("click", () => { ui.draftModal.hidden = true; });
+  ui.draftGenerateBtn.addEventListener("click", generateDraftForModal);
+  ui.draftSaveLocalBtn.addEventListener("click", async () => {
+    try {
+      await saveDraftEdits();
+      toast("Draft saved locally.", "ok");
+    } catch (err) {
+      toast(`Save failed: ${err.message}`, "err");
+    }
+  });
+  ui.draftPushBtn.addEventListener("click", pushDraftToMail);
 
   // Inbox controls
   ui.mailSearch.addEventListener("input", (e) => {
@@ -1399,6 +1802,8 @@ function bindEvents() {
     state.mail.includeDismissed = e.target.checked;
     loadInbox();
   });
+  ui.sendersRulesBtn.addEventListener("click", toggleSendersRules);
+  ui.srRefreshBtn.addEventListener("click", loadSendersAndRules);
   ui.syncNowBtn.addEventListener("click", triggerMailSync);
 
   // Jobs & Activity controls

@@ -135,8 +135,8 @@ export function el(tag, attrs = null, ...children) {
       } else if (key === "value") {
         node.value = String(val);
       } else if (key === "href") {
-        const s = String(val);
-        if (s.startsWith("/") || s.startsWith("#")) {
+        const s = String(val).trim();
+        if (s.startsWith("/") || s.startsWith("#") || s.toLowerCase().startsWith("https://")) {
           node.setAttribute("href", s);
         }
       } else {

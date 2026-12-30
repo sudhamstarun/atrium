@@ -16,7 +16,10 @@ from atrium.core.secrets import build_secret_store, format_op_ref
 from atrium.core.security import generate_token, load_api_token, store_api_token
 from atrium.mcp.stdio_bridge import run_stdio_bridge
 from atrium.modules.mail.module import add_mail_account, remove_mail_account
-from atrium.modules.mail.providers.ms_graph import run_device_code_flow
+from atrium.modules.mail.providers.ms_graph import (
+    run_device_code_flow,
+    run_upgrade_device_code_flow,
+)
 from atrium.ops import get_status, print_status, stack_down, stack_up
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -149,6 +152,54 @@ async def _mail_add_outlook(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _mail_upgrade_outlook(args: argparse.Namespace) -> int:
+    settings = Settings()
+    store = build_secret_store(settings)
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        account = await db.fetchone(
+            "SELECT * FROM mail_accounts WHERE label = ?",
+            (args.label,),
+        )
+        if account is None:
+            print(f"Mail account {args.label!r} not found.", file=sys.stderr)
+            return 1
+        if account["provider"] != "ms_graph":
+            print(f"Mail account {args.label!r} is not an Outlook/Graph account.", file=sys.stderr)
+            return 1
+
+        try:
+            cfg = json.loads(account.get("config_json") or "{}")
+        except json.JSONDecodeError:
+            cfg = {}
+        tenant = str(cfg.get("tenant") or "consumers")
+        client_id_ref = str(cfg.get("client_id_ref") or settings.op_ms_client_id_ref)
+        client_id = await store.get(client_id_ref)
+        if not client_id:
+            print(f"Missing Microsoft Entra client_id at {client_id_ref!r}.", file=sys.stderr)
+            return 1
+
+        secret_ref, _result = await run_upgrade_device_code_flow(
+            client_id=client_id,
+            tenant=tenant,
+            label=args.label,
+            secret_store=store,
+        )
+        cfg["graph_scope_mode"] = "read_write"
+        await db.execute(
+            "UPDATE mail_accounts SET secret_ref = ?, config_json = ? WHERE id = ?",
+            (secret_ref, json.dumps(cfg), account["id"]),
+        )
+    finally:
+        await db.close()
+    print(
+        f"Upgraded Outlook account '{args.label}' to opt-in Mail.ReadWrite "
+        "(filing & drafts enabled; send permission is never requested)."
+    )
+    return 0
+
+
 async def _mail_list() -> int:
     settings = Settings()
     db = Database(settings.db_path)
@@ -252,6 +303,13 @@ def main(argv: list[str] | None = None) -> int:
 
     mail_sync_p = mail_sub.add_parser("sync", help="Trigger mail.triage on the running Atrium server.")
     mail_sync_p.set_defaults(func=lambda _a: asyncio.run(_mail_sync()))
+
+    upgrade_p = mail_sub.add_parser(
+        "upgrade-outlook",
+        help="Opt into Mail.ReadWrite for an Outlook/M365 account (read/file/draft only; never sends).",
+    )
+    upgrade_p.add_argument("--label", required=True)
+    upgrade_p.set_defaults(func=lambda a: asyncio.run(_mail_upgrade_outlook(a)))
 
     up_p = sub.add_parser("up", help="Start Ollama (llm-ctl), Atrium, and Tailscale Serve.")
     up_p.add_argument("--profile", choices=["max", "balanced", "safe"], help="llm-ctl profile.")

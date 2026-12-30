@@ -1,4 +1,4 @@
-"""Pillar #1 — Strictly Read-Only Multi-Provider Mail Sync & Triage module."""
+"""Pillar #1 — Attention-First Multi-Provider Mail Sync, Filing & Safe Drafting module."""
 
 from __future__ import annotations
 
@@ -13,12 +13,27 @@ from pydantic import BaseModel
 from atrium.config import Settings
 from atrium.core.approvals import record_audit
 from atrium.core.db import Database, new_id, utc_now_iso
+from atrium.core.llm import LLMClient
 from atrium.core.registry import AtriumModule, JobDef, ResourceDef, ToolDef
 from atrium.core.scheduler import JobAlreadyRunningError, JobContext, Scheduler
 from atrium.core.secrets import SecretStore
-from atrium.modules.mail.providers.base import MailProvider
+from atrium.modules.mail.drafting import (
+    generate_draft,
+    get_draft,
+    list_drafts,
+    push_draft,
+    update_draft,
+)
+from atrium.modules.mail.providers.base import MailProvider, parse_sender_identity
 from atrium.modules.mail.providers.imap import ImapMailProvider
 from atrium.modules.mail.providers.ms_graph import MsGraphMailProvider
+from atrium.modules.mail.rules import (
+    RuleMatchType,
+    delete_rule,
+    list_noisy_senders,
+    list_rules,
+    upsert_rule,
+)
 from atrium.modules.mail.triage import MailCategory, sync_and_triage_account
 
 logger = logging.getLogger(__name__)
@@ -26,12 +41,31 @@ logger = logging.getLogger(__name__)
 
 class RecategorizeRequest(BaseModel):
     category: MailCategory
+    apply_to_sender: bool = False
 
 
 class BulkDismissRequest(BaseModel):
     category: MailCategory | None = None
     account_id: str | None = None
     item_ids: list[str] | None = None
+
+
+class CreateRuleRequest(BaseModel):
+    match_type: RuleMatchType
+    pattern: str
+    category: MailCategory
+    source: str = "manual"
+
+
+class CreateDraftRequest(BaseModel):
+    instructions: str | None = None
+
+
+class UpdateDraftRequest(BaseModel):
+    body_text: str | None = None
+    subject: str | None = None
+    to_address: str | None = None
+
 
 ProviderFactory = Callable[[dict[str, Any], SecretStore, Settings], MailProvider]
 
@@ -65,6 +99,7 @@ def default_provider_factory(
             client_id_ref=str(cfg.get("client_id_ref") or settings.op_ms_client_id_ref),
             secret_store=secret_store,
             tenant=str(cfg.get("tenant") or "common"),
+            graph_scope_mode=str(cfg.get("graph_scope_mode") or "read_only"),
         )
     raise ValueError(f"Unsupported mail provider: {provider_kind!r}")
 
@@ -91,6 +126,7 @@ def _public_account(row: dict[str, Any]) -> dict[str, Any]:
 def _public_item(row: dict[str, Any]) -> dict[str, Any]:
     item = dict(row)
     item["dismissed"] = bool(item.get("dismissed"))
+    item["is_bulk"] = bool(item.get("is_bulk"))
     return item
 
 
@@ -137,10 +173,10 @@ async def remove_mail_account(db: Database, label: str) -> bool:
 
 
 class MailModule(AtriumModule):
-    """Read-only Gmail / Outlook.com / Outlook 365 sync & triage module."""
+    """Attention-first Gmail / Outlook.com / Outlook 365 sync, filing & safe drafting module."""
 
     name = "mail"
-    description = "Strictly read-only multi-provider email sync, triage, and digest."
+    description = "Attention-first email sync, rules, safe archiving, and draft replies (never sends/deletes)."
 
     def __init__(
         self,
@@ -149,12 +185,14 @@ class MailModule(AtriumModule):
         secret_store: SecretStore,
         settings: Settings,
         scheduler_getter: Callable[[], Scheduler | None] | None = None,
+        llm_getter: Callable[[], LLMClient | None] | None = None,
         provider_factory: ProviderFactory | None = None,
     ) -> None:
         self._db = db
         self._secret_store = secret_store
         self._settings = settings
         self._scheduler_getter = scheduler_getter
+        self._llm_getter = llm_getter
         self._provider_factory = provider_factory or default_provider_factory
 
     def jobs(self) -> list[JobDef]:
@@ -233,10 +271,91 @@ class MailModule(AtriumModule):
             ToolDef(
                 module=self.name,
                 name="trigger_sync",
-                description="Enqueue the read-only mail.triage sync job in the LOW GPU lane.",
+                description="Enqueue the mail.triage sync & filing job in the LOW GPU lane.",
                 parameters={"type": "object", "properties": {}, "additionalProperties": False},
                 handler=self._tool_trigger_sync,
                 read_only=True,
+            ),
+            ToolDef(
+                module=self.name,
+                name="list_rules",
+                description="List deterministic mail rules evaluated before the LLM classifier.",
+                parameters={"type": "object", "properties": {}, "additionalProperties": False},
+                handler=self._tool_list_rules,
+                read_only=True,
+            ),
+            ToolDef(
+                module=self.name,
+                name="list_noisy_senders",
+                description="List top noisy/bulk senders with unsubscribe URLs and rule status.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "category": {"type": "string", "default": "noise"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=self._tool_list_noisy_senders,
+                read_only=True,
+            ),
+            ToolDef(
+                module=self.name,
+                name="draft_reply",
+                description="Generate a local plain-text reply draft stored in SQLite (never sent).",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "item_id": {"type": "string"},
+                        "instructions": {"type": "string"},
+                    },
+                    "required": ["item_id"],
+                    "additionalProperties": False,
+                },
+                handler=self._tool_draft_reply,
+                read_only=True,
+            ),
+            ToolDef(
+                module=self.name,
+                name="add_rule",
+                description="Create or update a deterministic mail sorting rule (requires approval).",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "match_type": {
+                            "type": "string",
+                            "enum": ["sender_email", "sender_domain", "subject_contains"],
+                        },
+                        "pattern": {"type": "string"},
+                        "category": {
+                            "type": "string",
+                            "enum": [
+                                "needs_attention",
+                                "security_otp",
+                                "paper_trail",
+                                "reading",
+                                "noise",
+                            ],
+                        },
+                    },
+                    "required": ["match_type", "pattern", "category"],
+                    "additionalProperties": False,
+                },
+                handler=self._tool_add_rule,
+                read_only=False,
+            ),
+            ToolDef(
+                module=self.name,
+                name="push_draft",
+                description="Push a local draft into Gmail or Outlook Drafts folder (requires approval; never sends).",
+                parameters={
+                    "type": "object",
+                    "properties": {"draft_id": {"type": "string"}},
+                    "required": ["draft_id"],
+                    "additionalProperties": False,
+                },
+                handler=self._tool_push_draft,
+                read_only=False,
             ),
         ]
 
@@ -309,10 +428,128 @@ class MailModule(AtriumModule):
 
         @router.post("/items/{item_id}/category")
         async def recategorize_item(item_id: str, body: RecategorizeRequest) -> dict[str, Any]:
-            updated = await self.recategorize_item(item_id, body.category)
+            updated, created_rule = await self.recategorize_item(
+                item_id,
+                body.category,
+                apply_to_sender=body.apply_to_sender,
+            )
             if updated is None:
                 raise HTTPException(status_code=404, detail=f"Mail item {item_id!r} not found.")
-            return {"item": updated}
+            payload: dict[str, Any] = {"item": updated}
+            if created_rule is not None:
+                payload["rule"] = created_rule
+            return payload
+
+        @router.get("/rules")
+        async def get_rules() -> dict[str, Any]:
+            return {"rules": await list_rules(self._db)}
+
+        @router.post("/rules", status_code=201)
+        async def create_rule(body: CreateRuleRequest) -> dict[str, Any]:
+            try:
+                rule = await upsert_rule(
+                    self._db,
+                    match_type=body.match_type,
+                    pattern=body.pattern,
+                    category=body.category,
+                    source=body.source,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            await record_audit(
+                self._db,
+                actor="pwa",
+                module=self.name,
+                action="mail.rule_created",
+                target_type="mail_rule",
+                target_id=rule["id"],
+                status="ok",
+                detail={
+                    "match_type": rule["match_type"],
+                    "pattern": rule["pattern"],
+                    "category": rule["category"],
+                    "source": rule["source"],
+                },
+            )
+            return {"rule": rule}
+
+        @router.delete("/rules/{rule_id}")
+        async def remove_rule(rule_id: str) -> dict[str, Any]:
+            deleted = await delete_rule(self._db, rule_id)
+            if not deleted:
+                raise HTTPException(status_code=404, detail=f"Mail rule {rule_id!r} not found.")
+            await record_audit(
+                self._db,
+                actor="pwa",
+                module=self.name,
+                action="mail.rule_deleted",
+                target_type="mail_rule",
+                target_id=rule_id,
+                status="ok",
+                detail={},
+            )
+            return {"deleted": True, "id": rule_id}
+
+        @router.get("/senders")
+        async def get_senders(
+            category: str | None = Query(default="noise"),
+            limit: int = Query(default=30, ge=1, le=100),
+        ) -> dict[str, Any]:
+            cat_filter = category.strip() if category and category.strip() else None
+            senders = await list_noisy_senders(self._db, category=cat_filter, limit=limit)
+            return {"senders": senders}
+
+        @router.post("/items/{item_id}/draft", status_code=201)
+        async def create_item_draft(
+            item_id: str,
+            body: CreateDraftRequest | None = None,
+        ) -> dict[str, Any]:
+            item = await self.get_item_by_id(item_id)
+            if item is None:
+                raise HTTPException(status_code=404, detail=f"Mail item {item_id!r} not found.")
+            llm = self._llm_getter() if self._llm_getter else None
+            if llm is None:
+                raise HTTPException(status_code=503, detail="LLM client is unavailable.")
+            draft = await generate_draft(
+                self._db,
+                llm,
+                self._settings,
+                item=item,
+                instructions=body.instructions if body else None,
+            )
+            return {"draft": draft}
+
+        @router.get("/drafts")
+        async def get_drafts(
+            item_id: str | None = Query(default=None),
+            status: str | None = Query(default=None),
+            limit: int = Query(default=50, ge=1, le=200),
+        ) -> dict[str, Any]:
+            drafts = await list_drafts(self._db, item_id=item_id, status=status, limit=limit)
+            return {"drafts": drafts}
+
+        @router.patch("/drafts/{draft_id}")
+        async def patch_draft(draft_id: str, body: UpdateDraftRequest) -> dict[str, Any]:
+            updated = await update_draft(
+                self._db,
+                draft_id,
+                body_text=body.body_text,
+                subject=body.subject,
+                to_address=body.to_address,
+            )
+            if updated is None:
+                raise HTTPException(status_code=404, detail=f"Mail draft {draft_id!r} not found.")
+            return {"draft": updated}
+
+        @router.post("/drafts/{draft_id}/push")
+        async def push_mail_draft(draft_id: str) -> dict[str, Any]:
+            try:
+                draft = await self.push_draft_by_id(draft_id, actor="pwa")
+            except LookupError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            return {"draft": draft}
 
         @router.post("/items/{item_id}/dismiss")
         async def dismiss_item(item_id: str) -> dict[str, Any]:
@@ -448,15 +685,35 @@ class MailModule(AtriumModule):
             return None
         return await self.get_item_by_id(item_id)
 
-    async def recategorize_item(self, item_id: str, category: MailCategory) -> dict[str, Any] | None:
+    async def recategorize_item(
+        self,
+        item_id: str,
+        category: MailCategory,
+        *,
+        apply_to_sender: bool = False,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         existing = await self.get_item_by_id(item_id)
         if existing is None:
-            return None
+            return None, None
         old_category = existing["category"]
         await self._db.execute(
             "UPDATE mail_items SET category = ? WHERE id = ?",
             (category, item_id),
         )
+        created_rule: dict[str, Any] | None = None
+        if apply_to_sender:
+            sender_email = (existing.get("sender_email") or "").strip().lower()
+            if not sender_email:
+                parsed_email, _ = parse_sender_identity(existing.get("sender"))
+                sender_email = parsed_email or ""
+            if sender_email:
+                created_rule = await upsert_rule(
+                    self._db,
+                    match_type="sender_email",
+                    pattern=sender_email,
+                    category=category,
+                    source="pwa",
+                )
         await record_audit(
             self._db,
             actor="pwa",
@@ -468,11 +725,33 @@ class MailModule(AtriumModule):
             detail={
                 "old_category": old_category,
                 "new_category": category,
+                "apply_to_sender": apply_to_sender,
+                "rule_id": created_rule["id"] if created_rule else None,
                 "subject": existing.get("subject"),
                 "sender": existing.get("sender"),
             },
         )
-        return await self.get_item_by_id(item_id)
+        return await self.get_item_by_id(item_id), created_rule
+
+    async def push_draft_by_id(self, draft_id: str, *, actor: str = "pwa") -> dict[str, Any]:
+        draft = await get_draft(self._db, draft_id)
+        if draft is None:
+            raise LookupError(f"Mail draft {draft_id!r} not found.")
+        item = await self._db.fetchone("SELECT * FROM mail_items WHERE id = ?", (draft["item_id"],))
+        if item is None:
+            raise LookupError(f"Mail item {draft['item_id']!r} not found.")
+        account = await self._db.fetchone("SELECT * FROM mail_accounts WHERE id = ?", (draft["account_id"],))
+        if account is None:
+            raise LookupError(f"Mail account {draft['account_id']!r} not found.")
+        provider = self._provider_factory(account, self._secret_store, self._settings)
+        return await push_draft(
+            self._db,
+            draft=draft,
+            item=item,
+            account=account,
+            provider=provider,
+            actor=actor,
+        )
 
     async def bulk_dismiss(
         self,
@@ -547,6 +826,8 @@ class MailModule(AtriumModule):
         accounts = await self.list_accounts()
         return {
             "trust_boundary": "untrusted_external_email",
+            "filing_mode": self._settings.mail_filing_mode,
+            "otp_expiry_minutes": self._settings.mail_otp_expiry_minutes,
             "total": total,
             "by_category": counts,
             "top_items": items,
@@ -591,3 +872,45 @@ class MailModule(AtriumModule):
         except JobAlreadyRunningError as exc:
             return {"status": "already_running", "detail": str(exc)}
         return {"status": "queued", "job_id": job_id, "full_name": "mail.triage"}
+
+    async def _tool_list_rules(self, _args: dict[str, Any]) -> dict[str, Any]:
+        return {"rules": await list_rules(self._db)}
+
+    async def _tool_list_noisy_senders(self, args: dict[str, Any]) -> dict[str, Any]:
+        category = args.get("category")
+        cat_filter = str(category).strip() if category and str(category).strip() else None
+        limit = int(args.get("limit", 30))
+        return {
+            "trust_boundary": "untrusted_external_email",
+            "senders": await list_noisy_senders(self._db, category=cat_filter, limit=limit),
+        }
+
+    async def _tool_draft_reply(self, args: dict[str, Any]) -> dict[str, Any]:
+        item_id = str(args.get("item_id") or "")
+        item = await self.get_item_by_id(item_id)
+        if item is None:
+            return {"error": f"Mail item {item_id!r} not found."}
+        llm = self._llm_getter() if self._llm_getter else None
+        if llm is None:
+            return {"error": "LLM client is unavailable."}
+        draft = await generate_draft(
+            self._db,
+            llm,
+            self._settings,
+            item=item,
+            instructions=args.get("instructions"),
+        )
+        return {"draft": draft, "status": "local_only"}
+
+    async def _tool_add_rule(self, args: dict[str, Any]) -> dict[str, Any]:
+        rule = await upsert_rule(
+            self._db,
+            match_type=args["match_type"],
+            pattern=str(args["pattern"]),
+            category=args["category"],
+            source="mcp",
+        )
+        return {"rule": rule}
+
+    async def _tool_push_draft(self, args: dict[str, Any]) -> dict[str, Any]:
+        return {"draft": await self.push_draft_by_id(str(args["draft_id"]), actor="mcp")}

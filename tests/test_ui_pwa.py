@@ -98,3 +98,15 @@ def test_pwa_static_hygiene_zero_cdn_catppuccin_and_no_innerhtml() -> None:
     assert '[data-theme="mocha"]' in css
     assert '[data-theme="latte"]' in css
     assert "prefers-color-scheme: light" in css
+
+    # Phase 4 attention-first UI elements & safe external unsubscribe link attributes
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    html = (STATIC_DIR / "ui.html").read_text(encoding="utf-8")
+    for bucket_label in ("Needs Attention", "Security / OTP", "Paper Trail", "Reading", "Noise"):
+        assert bucket_label in js, f"Missing attention bucket label {bucket_label!r} in app.js"
+    assert "Always for sender" in js
+    assert "Silence Forever" in js
+    assert "Draft Reply" in js
+    assert "noopener noreferrer" in js
+    assert "Senders &amp; Rules" in html
+    assert "Save to Mail Drafts" in html

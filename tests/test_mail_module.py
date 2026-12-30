@@ -14,25 +14,58 @@ import pytest
 
 from atrium.core.secrets import EnvSecretStore
 from atrium.modules.mail.module import add_mail_account
-from atrium.modules.mail.providers.base import FetchResult, MailProviderError, RawMessage, clean_and_truncate
+from atrium.modules.mail.providers.base import (
+    FetchResult,
+    MailProviderError,
+    RawMessage,
+    clean_and_truncate,
+    detect_bulk_headers,
+    extract_https_unsubscribe,
+)
 from atrium.modules.mail.providers.imap import ImapMailProvider
 from atrium.modules.mail.providers.ms_graph import GRAPH_READ_ONLY_SCOPES, MsGraphMailProvider
 from atrium.modules.mail.triage import parse_triage_json
 from tests.conftest import AUTH_HEADERS, make_ollama_transport, make_sse_bytes
 
 
-def test_static_guardrail_zero_smtplib_and_zero_write_scopes() -> None:
-    """Assert atrium/ contains zero smtplib imports and zero mail write/send scopes."""
+def test_static_guardrail_zero_smtplib_and_zero_send_scopes() -> None:
+    """Assert atrium/ contains zero smtplib, zero Mail.Send, zero HTTP DELETE, and default Mail.Read only."""
     atrium_root = Path(__file__).resolve().parent.parent / "atrium"
-    forbidden_tokens = ["smtplib", "Mail" + ".Send", "Mail" + ".ReadWrite"]
+    forbidden_tokens = [
+        "smtplib",
+        "Mail" + ".Send",
+        "client.delete(",
+        "httpx.delete(",
+        '"DELETE"',
+        "'DELETE'",
+    ]
     violations: list[str] = []
     for py_file in atrium_root.rglob("*.py"):
         text = py_file.read_text(encoding="utf-8")
         for token in forbidden_tokens:
             if token in text:
                 violations.append(f"{py_file}: contains forbidden token {token!r}")
+        if "Mail" + ".ReadWrite" in text and py_file.name not in {"ms_graph.py", "cli.py"}:
+            violations.append(f"{py_file}: unexpected Mail.ReadWrite outside opt-in upgrade")
     assert violations == [], "\n".join(violations)
     assert GRAPH_READ_ONLY_SCOPES == ["Mail.Read"]
+
+
+def test_https_only_list_unsubscribe_and_bulk_detection() -> None:
+    assert (
+        extract_https_unsubscribe("<mailto:unsub@ex.com>, <https://ex.com/u?id=1>")
+        == "https://ex.com/u?id=1"
+    )
+    assert extract_https_unsubscribe("<mailto:unsub@ex.com>") is None
+    assert extract_https_unsubscribe("<http://insecure.ex.com/u>") is None
+    assert extract_https_unsubscribe("<javascript:alert(1)>") is None
+    assert extract_https_unsubscribe("") is None
+
+    assert detect_bulk_headers(list_unsubscribe="<mailto:a@b.com>") is True
+    assert detect_bulk_headers(precedence="bulk") is True
+    assert detect_bulk_headers(auto_submitted="auto-generated") is True
+    assert detect_bulk_headers(auto_submitted="no") is False
+    assert detect_bulk_headers() is False
 
 
 def test_html_cleanup_and_truncation() -> None:
@@ -112,16 +145,25 @@ async def test_ms_graph_persists_next_link_when_max_messages_reached() -> None:
     assert "delta_link" not in res.cursor
 
 
-def test_parse_triage_json_fallback_on_malformed() -> None:
+def test_parse_triage_json_fallback_on_malformed_and_low_confidence() -> None:
     ok = parse_triage_json(
-        '{"category": "finance", "urgency": 4, "summary": "Invoice due Friday", "action_hint": "Pay invoice"}',
+        '{"category": "paper_trail", "confidence": 0.92, "urgency": 4, "summary": "Invoice due Friday", "action_hint": "Pay invoice"}',
         "Fallback Subject",
     )
-    assert ok.category == "finance"
+    assert ok.category == "paper_trail"
+    assert ok.confidence == 0.92
     assert ok.urgency == 4
 
+    low_conf = parse_triage_json(
+        '{"category": "noise", "confidence": 0.72, "urgency": 1, "summary": "Maybe spam"}',
+        "Fallback Subject",
+        min_confidence=0.80,
+    )
+    assert low_conf.category == "needs_attention"
+
     bad = parse_triage_json("not valid json {{{", "Receipt from Acme")
-    assert bad.category == "uncategorized"
+    assert bad.category == "needs_attention"
+    assert bad.confidence == 0.0
     assert bad.urgency == 1
     assert bad.summary == "Receipt from Acme"
 
@@ -307,7 +349,8 @@ async def test_mail_triage_error_isolation_rest_and_mcp_parity(make_client) -> N
         if llm_calls == 1:
             content = json.dumps(
                 {
-                    "category": "urgent",
+                    "category": "needs_attention",
+                    "confidence": 0.95,
                     "urgency": 5,
                     "summary": "Budget sign-off needed today",
                     "action_hint": "Review budget doc",
@@ -363,11 +406,12 @@ async def test_mail_triage_error_isolation_rest_and_mcp_parity(make_client) -> N
     assert by_label["good"]["last_error"] is None
     assert by_label["good"]["last_synced_at"] is not None
 
-    # Verify REST summary & items (including malformed JSON fallback to uncategorized)
+    # Verify REST summary & items (including malformed JSON fallback to needs_attention)
     rest_summary = (await client.get("/v1/mail/summary", headers=AUTH_HEADERS)).json()
     assert rest_summary["total"] == 2
     assert rest_summary["trust_boundary"] == "untrusted_external_email"
-    assert rest_summary["by_category"] == {"urgent": 1, "uncategorized": 1}
+    assert rest_summary["filing_mode"] == "shadow"
+    assert rest_summary["by_category"] == {"needs_attention": 2}
 
     # Verify MCP tool parity for mail.get_digest
     mcp_resp = await client.post(
@@ -441,9 +485,9 @@ async def test_mail_recategorize_and_bulk_dismiss_audit(make_client) -> None:
             )
 
     responses = [
-        {"category": "noise", "urgency": 1, "summary": "Sale promo", "action_hint": None},
-        {"category": "noise", "urgency": 1, "summary": "Newsletter", "action_hint": None},
-        {"category": "finance", "urgency": 3, "summary": "Bank statement", "action_hint": "Review"},
+        {"category": "noise", "confidence": 0.95, "urgency": 1, "summary": "Sale promo", "action_hint": None},
+        {"category": "noise", "confidence": 0.95, "urgency": 1, "summary": "Newsletter", "action_hint": None},
+        {"category": "paper_trail", "confidence": 0.95, "urgency": 3, "summary": "Bank statement", "action_hint": "Review"},
     ]
     call_idx = 0
 
@@ -489,10 +533,10 @@ async def test_mail_recategorize_and_bulk_dismiss_audit(make_client) -> None:
     ok_resp = await client.post(
         f"/v1/mail/items/{promo_id}/category",
         headers=AUTH_HEADERS,
-        json={"category": "subscriptions"},
+        json={"category": "reading"},
     )
     assert ok_resp.status_code == 200
-    assert ok_resp.json()["item"]["category"] == "subscriptions"
+    assert ok_resp.json()["item"]["category"] == "reading"
 
     # Recategorize: invalid category -> 422
     bad_cat = await client.post(
@@ -537,15 +581,15 @@ async def test_mail_recategorize_and_bulk_dismiss_audit(make_client) -> None:
     assert "mail.recategorized" in by_action
     assert by_action["mail.recategorized"]["target_id"] == promo_id
     assert by_action["mail.recategorized"]["detail"]["old_category"] == "noise"
-    assert by_action["mail.recategorized"]["detail"]["new_category"] == "subscriptions"
+    assert by_action["mail.recategorized"]["detail"]["new_category"] == "reading"
     assert "mail.bulk_dismissed" in by_action
     assert by_action["mail.bulk_dismissed"]["detail"]["dismissed_count"] == 1
     assert by_action["mail.bulk_dismissed"]["detail"]["category"] == "noise"
 
-    # Remaining undismissed items: subscriptions (promo) + finance (statement)
+    # Remaining undismissed items: reading (promo) + paper_trail (statement)
     remaining = (await client.get("/v1/mail/summary", headers=AUTH_HEADERS)).json()
     assert remaining["total"] == 2
-    assert remaining["by_category"] == {"subscriptions": 1, "finance": 1}
+    assert remaining["by_category"] == {"reading": 1, "paper_trail": 1}
 
     # Summary respects optional account_id filter for per-account chip counts
     gmail_id = remaining["accounts"][0]["id"]
@@ -553,7 +597,7 @@ async def test_mail_recategorize_and_bulk_dismiss_audit(make_client) -> None:
         await client.get(f"/v1/mail/summary?account_id={gmail_id}", headers=AUTH_HEADERS)
     ).json()
     assert scoped["total"] == 2
-    assert scoped["by_category"] == {"subscriptions": 1, "finance": 1}
+    assert scoped["by_category"] == {"reading": 1, "paper_trail": 1}
     other = (
         await client.get("/v1/mail/summary?account_id=nonexistent-acct", headers=AUTH_HEADERS)
     ).json()

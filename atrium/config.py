@@ -49,12 +49,18 @@ class Settings(BaseSettings):
     # MCP server
     mcp_enabled: bool = True
 
-    # Mail pillar (strictly read-only)
+    # Mail pillar (attention-first sorting, safe archiving & reply drafting — never sends/deletes)
     mail_enabled: bool = True
-    mail_sync_interval_seconds: float = Field(default=0.0, ge=0.0)
+    mail_sync_interval_seconds: float = Field(default=600.0, ge=0.0)
     mail_lookback_days: int = Field(default=7, ge=1, le=90)
     mail_max_messages_per_run: int = Field(default=30, ge=1, le=200)
     mail_max_body_chars: int = Field(default=1500, ge=200, le=20000)
+    mail_filing_mode: Literal["shadow", "label_only", "auto_file"] = "shadow"
+    mail_min_confidence: float = Field(default=0.80, ge=0.5, le=1.0)
+    mail_otp_expiry_minutes: int = Field(default=15, ge=1, le=1440)
+    mail_label_prefix: str = "Atrium"
+    draft_model: str | None = None
+    mail_style_path: Path = Path("data/mail_style.md")
 
     max_tool_iterations: int = Field(default=8, ge=1, le=32)
     default_system_prompt: str = (

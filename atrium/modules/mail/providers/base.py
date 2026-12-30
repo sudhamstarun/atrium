@@ -5,17 +5,19 @@ from __future__ import annotations
 import html
 import re
 from dataclasses import dataclass, field
+from email.utils import parseaddr
 from html.parser import HTMLParser
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlparse
 
 
 class MailProviderError(RuntimeError):
-    """Raised when a mail provider fails to authenticate or fetch messages."""
+    """Raised when a mail provider fails to authenticate, fetch, file, or draft messages."""
 
 
 @dataclass(frozen=True)
 class RawMessage:
-    """Normalized read-only email payload passed to the local triage model."""
+    """Normalized email payload passed to the local rule engine and triage model."""
 
     external_id: str
     sender: str
@@ -24,6 +26,11 @@ class RawMessage:
     received_at: str | None = None
     internet_msg_id: str | None = None
     snippet: str = ""
+    sender_email: str | None = None
+    sender_domain: str | None = None
+    is_bulk: bool = False
+    unsubscribe_url: str | None = None
+    uidvalidity: int | None = None
 
 
 @dataclass(frozen=True)
@@ -32,6 +39,34 @@ class FetchResult:
 
     messages: list[RawMessage] = field(default_factory=list)
     cursor: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class FilingAction:
+    """Deterministic filing action planned for a single triaged email."""
+
+    label: str
+    folder_name: str
+    archive_from_inbox: bool
+    mark_read: bool
+    next_status: str
+    apply_external: bool = True
+
+
+@dataclass(frozen=True)
+class FilingResult:
+    """Outcome of applying a FilingAction on a provider mailbox."""
+
+    status: str
+    folder_ids: dict[str, str] | None = None
+    moved_external_id: str | None = None
+
+
+@dataclass(frozen=True)
+class DraftResult:
+    """Outcome of creating/updating a draft in the provider's Drafts folder (never sent)."""
+
+    provider_draft_id: str | None = None
 
 
 @runtime_checkable
@@ -183,3 +218,68 @@ def make_snippet(body_text: str, max_chars: int = 240) -> str:
     if len(flat) <= max_chars:
         return flat
     return flat[: max(0, max_chars - 1)].rstrip() + "…"
+
+
+_ANGLE_TOKEN_RE = re.compile(r"<([^>]+)>")
+_HTTPS_TOKEN_RE = re.compile(r"https://[^\s<>,;\"']+", re.IGNORECASE)
+
+
+def parse_sender_identity(sender: str | None) -> tuple[str | None, str | None]:
+    """Extract normalized `(sender_email, sender_domain)` from a raw From header."""
+    if not sender:
+        return None, None
+    _name, addr = parseaddr(sender)
+    cleaned = (addr or "").strip().lower()
+    if "@" not in cleaned:
+        return None, None
+    local, _, domain = cleaned.rpartition("@")
+    if not local or not domain:
+        return None, None
+    return f"{local}@{domain}", domain
+
+
+def _validate_https_url(candidate: str) -> str | None:
+    raw = candidate.strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return None
+    return raw
+
+
+def extract_https_unsubscribe(header_value: str | None) -> str | None:
+    """Return the first valid `https://` URL from a `List-Unsubscribe` header.
+
+    Strictly rejects `mailto:`, `http:`, `javascript:`, and any other scheme.
+    """
+    if not header_value:
+        return None
+    for token in _ANGLE_TOKEN_RE.findall(header_value):
+        valid = _validate_https_url(token)
+        if valid:
+            return valid
+    for token in _HTTPS_TOKEN_RE.findall(header_value):
+        valid = _validate_https_url(token)
+        if valid:
+            return valid
+    return None
+
+
+def detect_bulk_headers(
+    *,
+    list_unsubscribe: str | None = None,
+    precedence: str | None = None,
+    auto_submitted: str | None = None,
+) -> bool:
+    """Detect bulk/automated mail signals from standard RFC headers."""
+    if list_unsubscribe and list_unsubscribe.strip():
+        return True
+    if precedence and precedence.strip().lower() in {"bulk", "list", "junk"}:
+        return True
+    if auto_submitted and auto_submitted.strip().lower() not in {"", "no"}:
+        return True
+    return False

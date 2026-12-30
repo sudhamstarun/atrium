@@ -47,7 +47,7 @@
 
       <div class="rail-footer">
         <span id="railVersion">Local-first · Tailscale</span>
-        <span>Mail: read-only</span>
+        <span>Mail: safe filing (never sends)</span>
       </div>
     </nav>
 
@@ -87,7 +87,26 @@
             <input id="mailShowDismissed" type="checkbox" />
             <span>Dismissed</span>
           </label>
+          <button id="sendersRulesBtn" class="btn btn-sm" type="button" aria-expanded="false">Senders &amp; Rules</button>
           <button id="syncNowBtn" class="btn btn-peach" type="button">Sync Now</button>
+        </div>
+
+        <div id="sendersRulesPanel" class="section-card senders-rules-panel" hidden>
+          <div class="sr-columns">
+            <div class="sr-col">
+              <div class="section-heading">
+                <h2>Noisy Senders</h2>
+                <button id="srRefreshBtn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+              </div>
+              <div id="noisySendersList" class="sr-list"></div>
+            </div>
+            <div class="sr-col">
+              <div class="section-heading">
+                <h2>Active Rules</h2>
+              </div>
+              <div id="mailRulesList" class="sr-list"></div>
+            </div>
+          </div>
         </div>
 
         <div id="categoryChips" class="chip-strip" role="group" aria-label="Category filter"></div>
@@ -185,6 +204,39 @@
       <div class="modal-actions">
         <button id="statusRefreshBtn" class="btn" type="button">Refresh</button>
         <button id="statusDoneBtn" class="btn btn-primary" type="button">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Draft Reply Modal (never sends email) -->
+  <div id="draftModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="draftModalTitle" hidden>
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h2 id="draftModalTitle">Draft Reply</h2>
+        <button id="draftModalClose" class="btn btn-ghost btn-sm" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="draftContext" class="kv-tile"></div>
+        <div class="draft-gen-row">
+          <input id="draftInstructions" class="input" type="text" placeholder="Optional instructions (e.g. 'Confirm Thursday at 2pm')" />
+          <button id="draftGenerateBtn" class="btn btn-peach" type="button">Generate</button>
+        </div>
+        <div id="draftStatusRow" class="mail-meta-top" hidden></div>
+        <label class="draft-field-label">To
+          <input id="draftToInput" class="input" type="text" />
+        </label>
+        <label class="draft-field-label">Subject
+          <input id="draftSubjectInput" class="input" type="text" />
+        </label>
+        <label class="draft-field-label">Reply Body
+          <textarea id="draftBodyInput" class="textarea draft-textarea" rows="8" placeholder="Generate a draft or write your reply here…"></textarea>
+        </label>
+        <p class="muted" style="margin:0;font-size:12px;">Creates an editable draft in Gmail or Outlook Drafts. Atrium never sends email.</p>
+      </div>
+      <div class="modal-actions">
+        <button id="draftCancelBtn" class="btn" type="button">Close</button>
+        <button id="draftSaveLocalBtn" class="btn" type="button" disabled>Save Edit</button>
+        <button id="draftPushBtn" class="btn btn-primary" type="button" disabled>Save to Mail Drafts</button>
       </div>
     </div>
   </div>
