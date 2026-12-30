@@ -12,7 +12,7 @@ import uvicorn
 
 from atrium.config import Settings
 from atrium.core.db import Database
-from atrium.core.secrets import build_secret_store, format_op_ref
+from atrium.core.secrets import build_secret_store, format_secret_ref
 from atrium.core.security import generate_token, load_api_token, store_api_token
 from atrium.mcp.stdio_bridge import run_stdio_bridge
 from atrium.modules.mail.module import add_mail_account, remove_mail_account
@@ -77,14 +77,17 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 async def _mail_add_gmail(args: argparse.Namespace) -> int:
     settings = Settings()
     store = build_secret_store(settings)
-    secret_ref = args.secret_ref or format_op_ref(
-        settings.op_vault,
+    vault = settings.keyring_service if settings.secrets_backend == "keyring" else settings.op_vault
+    secret_ref = args.secret_ref or format_secret_ref(
+        settings.secrets_backend,
+        vault,
         f"Mail - {args.label}",
         "password",
     )
     existing = await store.get(secret_ref)
     if not existing and not args.secret_ref:
-        app_pw = getpass.getpass(f"Gmail App Password for {args.email} (stored in 1Password): ").strip()
+        label_backend = "macOS Keychain" if settings.secrets_backend == "keyring" else "1Password"
+        app_pw = getpass.getpass(f"Gmail App Password for {args.email} (stored in {label_backend}): ").strip()
         if not app_pw:
             print("Aborted: empty App Password.", file=sys.stderr)
             return 1
@@ -118,11 +121,13 @@ async def _mail_add_outlook(args: argparse.Namespace) -> int:
     client_id = args.client_id or await store.get(settings.op_ms_client_id_ref)
     if not client_id:
         print(
-            f"Missing Microsoft Entra client_id at {settings.op_ms_client_id_ref!r}. "
-            "Store it in 1Password or pass --client-id.",
+            f"Missing Microsoft Entra client_id ({settings.op_ms_client_id_ref!r}). "
+            "Pass --client-id once (it will be saved in your configured secret store).",
             file=sys.stderr,
         )
         return 1
+    if args.client_id:
+        await store.put("Microsoft Entra", "client_id", args.client_id, category="API Credential")
 
     secret_ref, _result = await run_device_code_flow(
         client_id=client_id,

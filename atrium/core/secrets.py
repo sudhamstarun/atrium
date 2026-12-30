@@ -10,9 +10,13 @@ import re
 import time
 from typing import Protocol, runtime_checkable
 
+import keyring
+from keyring.errors import KeyringError
+
 logger = logging.getLogger(__name__)
 
 _OP_REF_RE = re.compile(r"^op://([^/]+)/([^/]+)/(.+)$")
+_KEYCHAIN_REF_RE = re.compile(r"^keychain://([^/]+)/(.+)$")
 
 
 class SecretStoreError(RuntimeError):
@@ -41,6 +45,33 @@ def op_ref_to_env_key(ref: str) -> str:
     raw = f"{item}_{field}".upper()
     slug = re.sub(r"[^A-Z0-9]+", "_", raw).strip("_")
     return f"ATRIUM_SECRET_{slug}"
+
+
+def format_secret_ref(backend: str, vault: str, item_title: str, field: str) -> str:
+    """Build a canonical reference string for the active secret backend."""
+    if backend == "keyring":
+        return f"keychain://{vault}/{_keyring_account_name(item_title, field)}"
+    return format_op_ref(vault, item_title, field)
+
+
+def _keyring_account_name(item_title: str, field: str) -> str:
+    """Map `(item_title, field)` to a stable macOS Keychain account name.
+
+    Preserves Phase 1 compatibility for `("Atrium API", "token")` -> `"api_token"`.
+    """
+    if item_title == "Atrium API" and field == "token":
+        return "api_token"
+    raw = f"{item_title}:{field}".lower()
+    return re.sub(r"[^a-z0-9:._-]+", "_", raw).strip("_")
+
+
+def ref_to_keyring_account(ref: str) -> str:
+    """Resolve `keychain://...` or `op://...` into a macOS Keychain account name."""
+    kc_match = _KEYCHAIN_REF_RE.match(ref.strip())
+    if kc_match:
+        return kc_match.group(2)
+    _, item, field = parse_op_ref(ref)
+    return _keyring_account_name(item, field)
 
 
 @runtime_checkable
@@ -278,14 +309,60 @@ class EnvSecretStore:
         return ref
 
 
+class KeyringSecretStore:
+    """SecretStore backed directly by macOS Keychain via `keyring`.
+
+    Zero bootstrap tokens, zero subprocess overhead, zero plaintext on disk,
+    and works unattended whenever the user session's login Keychain is unlocked.
+    """
+
+    def __init__(self, service: str = "atrium") -> None:
+        self.service = service
+
+    async def get(self, ref: str) -> str | None:
+        try:
+            account = ref_to_keyring_account(ref)
+        except ValueError as exc:
+            raise SecretStoreError(str(exc)) from exc
+        try:
+            val = await asyncio.to_thread(keyring.get_password, self.service, account)
+        except (KeyringError, RuntimeError, OSError) as exc:
+            raise SecretStoreError(
+                f"Keychain lookup failed for service={self.service!r} account={account!r}: {exc}"
+            ) from exc
+        if val and val.strip():
+            return val.strip()
+        return None
+
+    async def put(
+        self,
+        item_title: str,
+        field: str,
+        value: str,
+        *,
+        category: str = "API Credential",  # noqa: ARG002
+    ) -> str:
+        account = _keyring_account_name(item_title, field)
+        try:
+            await asyncio.to_thread(keyring.set_password, self.service, account, value)
+        except (KeyringError, RuntimeError, OSError) as exc:
+            raise SecretStoreError(
+                f"Keychain write failed for service={self.service!r} account={account!r}: {exc}"
+            ) from exc
+        return f"keychain://{self.service}/{account}"
+
+
 def build_secret_store(
     settings,
     *,
     initial_env_secrets: dict[str, str] | None = None,
 ) -> SecretStore:
-    """Construct the configured SecretStore (`op` or `env`)."""
-    backend = (getattr(settings, "secrets_backend", "op") or "op").lower()
+    """Construct the configured SecretStore (`keyring`, `op`, or `env`)."""
+    backend = (getattr(settings, "secrets_backend", "keyring") or "keyring").lower()
     vault = getattr(settings, "op_vault", "Atrium")
+    if backend == "keyring":
+        service = getattr(settings, "keyring_service", "atrium")
+        return KeyringSecretStore(service=service)
     if backend == "env":
         initial = dict(initial_env_secrets or {})
         api_token = getattr(settings, "api_token", None)
@@ -295,4 +372,6 @@ def build_secret_store(
         return EnvSecretStore(vault=vault, initial=initial)
     if backend == "op":
         return OnePasswordSecretStore(vault=vault)
-    raise ValueError(f"Unsupported ATRIUM_SECRETS_BACKEND: {backend!r} (expected 'op' or 'env').")
+    raise ValueError(
+        f"Unsupported ATRIUM_SECRETS_BACKEND: {backend!r} (expected 'keyring', 'op', or 'env')."
+    )

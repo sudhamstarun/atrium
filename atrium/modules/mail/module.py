@@ -91,9 +91,9 @@ async def add_mail_account(
     secret_ref: str,
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Insert a mail account referencing strictly an `op://` secret_ref."""
-    if not secret_ref.startswith("op://"):
-        raise ValueError("secret_ref must be a 1Password reference starting with 'op://'.")
+    """Insert a mail account referencing strictly a secret ref (`keychain://` or `op://`)."""
+    if not (secret_ref.startswith("op://") or secret_ref.startswith("keychain://")):
+        raise ValueError("secret_ref must be a secret reference starting with 'keychain://' or 'op://'.")
     account_id = new_id()
     now = utc_now_iso()
     await db.execute(
