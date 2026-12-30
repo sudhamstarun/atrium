@@ -23,7 +23,7 @@ from typing import Any
 
 from atrium.config import Settings
 from atrium.core.secrets import build_secret_store
-from atrium.core.security import load_api_token, load_secret
+from atrium.core.security import load_api_token
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
@@ -155,18 +155,16 @@ def _is_token_configured(cfg: Settings) -> bool:
     try:
         store = build_secret_store(cfg)
         return bool(asyncio.run(load_api_token(store, cfg)))
-    except Exception:
-        return bool(
-            load_secret(
-                cfg.keyring_username,
-                service=cfg.keyring_service,
-                env_fallback=cfg.api_token,
-                keyring_enabled=cfg.keyring_enabled,
-            )
-        )
+    except Exception as exc:
+        print(f"Warning: secret store lookup failed ({exc})", file=sys.stderr)
+        return False
 
 
-def get_status(settings: Settings | None = None) -> dict[str, Any]:
+def get_status(
+    settings: Settings | None = None,
+    *,
+    token_configured: bool | None = None,
+) -> dict[str, Any]:
     cfg = settings or Settings()
     health_url = f"http://{cfg.host}:{cfg.port}/health"
     atrium_pids = _port_listener_pids(cfg.port)
@@ -181,7 +179,8 @@ def get_status(settings: Settings | None = None) -> dict[str, Any]:
         else []
     )
 
-    token_configured = _is_token_configured(cfg)
+    if token_configured is None:
+        token_configured = _is_token_configured(cfg)
 
     return {
         "atrium_url": f"http://{cfg.host}:{cfg.port}",
@@ -242,7 +241,8 @@ def stack_up(
     """Start Ollama (`llm-ctl on`), Atrium (detached on 127.0.0.1), and Tailscale Serve."""
     cfg = settings or Settings()
 
-    if not _is_token_configured(cfg):
+    token_configured = _is_token_configured(cfg)
+    if not token_configured:
         print(
             "Warning: No Bearer token found in 1Password or ATRIUM_API_TOKEN. "
             "Run `atrium token` before connecting clients.",
@@ -287,7 +287,7 @@ def stack_up(
                 start_new_session=True,
             )
         PID_FILE.write_text(f"{proc.pid}\n", encoding="utf-8")
-        health = _wait_for_health(f"http://{cfg.host}:{cfg.port}/health", timeout_seconds=10.0)
+        health = _wait_for_health(f"http://{cfg.host}:{cfg.port}/health", timeout_seconds=30.0)
         if health is None:
             print(
                 f"Error: Atrium failed to become healthy on {cfg.host}:{cfg.port}. "
@@ -313,7 +313,7 @@ def stack_up(
                     print("Warning: `tailscale serve` returned non-zero status.", file=sys.stderr)
 
     print("")
-    print_status(get_status(cfg))
+    print_status(get_status(cfg, token_configured=token_configured))
     return 0
 
 
