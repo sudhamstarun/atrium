@@ -97,11 +97,53 @@ def is_bearer_token_valid(request: Request, expected_token: str | None) -> bool:
     return secrets.compare_digest(provided, expected_token)
 
 
+_LOOPBACK_CLIENTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def parse_allowed_logins(raw: str | Sequence[str] | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    return tuple(dict.fromkeys(entry.strip().lower() for entry in items if entry and entry.strip()))
+
+
+def extract_tailscale_login(
+    request: Request,
+    *,
+    enabled: bool,
+    allowed_logins: tuple[str, ...],
+) -> str | None:
+    """Validate `Tailscale-User-Login` injected by local `tailscale serve` over loopback.
+
+    Strictly returns None when:
+    - Tailscale auth is disabled or allowlist is empty (fail closed),
+    - the peer address is not loopback,
+    - the client sent an explicit `Authorization` header (never bypass a bad token), or
+    - the login header does not match an explicit allowlisted identity.
+    """
+    if not enabled or not allowed_logins:
+        return None
+    if request.headers.get("authorization"):
+        return None
+    client_host = request.client.host if request.client else ""
+    if client_host not in _LOOPBACK_CLIENTS:
+        return None
+    raw_login = (request.headers.get("tailscale-user-login") or "").strip().lower()
+    if not raw_login:
+        return None
+    for allowed in allowed_logins:
+        if secrets.compare_digest(raw_login, allowed):
+            return raw_login
+    return None
+
+
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     """Protects all configured prefixes (default: `/v1`, `/mcp`) with Bearer token auth.
 
-    Non-protected routes (e.g. minimal `/health`, `/ui`) are passed through; `/health`
-    checks `request.state.authenticated` itself before exposing detailed diagnostics.
+    When explicitly enabled via `tailscale_auth_enabled=True` with a non-empty
+    `tailscale_allowed_logins`, loopback requests carrying a matching `Tailscale-User-Login`
+    header (and no explicit `Authorization` header) may authenticate on `/v1/*` and `/health`.
+    `/mcp` always requires a valid Bearer token.
     """
 
     def __init__(
@@ -109,6 +151,9 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         app,
         protected_prefix: str | None = None,
         protected_prefixes: Sequence[str] | None = None,
+        tailscale_auth_enabled: bool = False,
+        tailscale_allowed_logins: str | Sequence[str] = "",
+        tailscale_excluded_prefixes: Sequence[str] = ("/mcp",),
     ) -> None:
         super().__init__(app)
         if protected_prefixes is not None:
@@ -118,6 +163,11 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         else:
             prefixes = ["/v1", "/mcp"]
         self.protected_prefixes: tuple[str, ...] = tuple(prefixes)
+        self.tailscale_auth_enabled = bool(tailscale_auth_enabled)
+        self.tailscale_allowed_logins = parse_allowed_logins(tailscale_allowed_logins)
+        self.tailscale_excluded_prefixes: tuple[str, ...] = tuple(
+            p.rstrip("/") for p in tailscale_excluded_prefixes if p
+        )
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         expected_token: str | None = getattr(request.app.state, "api_token", None)
@@ -126,11 +176,37 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             path == prefix or path.startswith(f"{prefix}/")
             for prefix in self.protected_prefixes
         )
+        is_tailscale_excluded = any(
+            path == prefix or path.startswith(f"{prefix}/")
+            for prefix in self.tailscale_excluded_prefixes
+        )
 
-        authenticated = is_bearer_token_valid(request, expected_token)
+        auth_method: str | None = None
+        auth_user: str | None = None
+
+        if is_bearer_token_valid(request, expected_token):
+            authenticated = True
+            auth_method = "bearer"
+        elif not is_tailscale_excluded:
+            ts_login = extract_tailscale_login(
+                request,
+                enabled=self.tailscale_auth_enabled,
+                allowed_logins=self.tailscale_allowed_logins,
+            )
+            if ts_login:
+                authenticated = True
+                auth_method = "tailscale"
+                auth_user = ts_login
+            else:
+                authenticated = False
+        else:
+            authenticated = False
+
         request.state.authenticated = authenticated
+        request.state.auth_method = auth_method
+        request.state.auth_user = auth_user
 
-        if is_protected:
+        if is_protected and not authenticated:
             if not expected_token:
                 return JSONResponse(
                     status_code=503,
@@ -141,11 +217,10 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
                         )
                     },
                 )
-            if not authenticated:
-                return JSONResponse(
-                    status_code=401,
-                    content={"detail": "Invalid or missing Bearer token."},
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Invalid or missing Bearer token."},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
         return await call_next(request)

@@ -45,6 +45,8 @@ const TAB_TITLES = {
 const state = {
   activeTab: "inbox",
   theme: localStorage.getItem(THEME_KEY) || "auto",
+  tailscaleAuth: false,
+  tailscaleUser: null,
   health: null,
   mail: {
     summary: null,
@@ -297,10 +299,30 @@ function clearTokenAndSignOut() {
 
 // ---------- Health & System Status Modal ----------
 
+function hasAuth() {
+  return Boolean(getToken() || state.tailscaleAuth);
+}
+
 async function checkHealth() {
   try {
     const data = await apiFetch("/health", { skipAuthPrompt: true });
     state.health = data;
+    if (data.authenticated && data.auth_method === "tailscale") {
+      state.tailscaleAuth = true;
+      state.tailscaleUser = data.auth_user || null;
+      if (!getToken()) {
+        ui.tokenBtn.textContent = "Tailscale";
+        ui.tokenBtn.title = `Signed in via Tailscale (${state.tailscaleUser || "verified"})`;
+      } else {
+        ui.tokenBtn.textContent = "Token";
+        ui.tokenBtn.title = "Bearer Token Settings";
+      }
+    } else if (!data.authenticated) {
+      state.tailscaleAuth = false;
+      state.tailscaleUser = null;
+      ui.tokenBtn.textContent = "Token";
+      ui.tokenBtn.title = "Bearer Token Settings";
+    }
     const isOk = data.status === "ok" && data.ollama_reachable;
     ui.healthDot.className = `dot ${isOk ? "ok" : "degraded"}`;
 
@@ -426,16 +448,16 @@ function switchTab(tab) {
     panel.hidden = key !== tab;
   }
 
-  if (tab === "inbox" && !state.mail.loaded && getToken()) loadInbox();
-  if (tab === "jobs" && getToken()) loadJobs();
-  if (tab === "activity" && getToken()) loadActivity();
-  if (tab === "chat" && getToken()) loadConversations();
+  if (tab === "inbox" && !state.mail.loaded && hasAuth()) loadInbox();
+  if (tab === "jobs" && hasAuth()) loadJobs();
+  if (tab === "activity" && hasAuth()) loadActivity();
+  if (tab === "chat" && hasAuth()) loadConversations();
 }
 
 // ---------- Tab 1: Inbox ----------
 
 async function loadInbox() {
-  if (!getToken()) {
+  if (!hasAuth()) {
     renderInboxEmpty("Token required", "Click Token in the header to connect to Atrium.");
     return;
   }
@@ -807,7 +829,7 @@ async function toggleSendersRules() {
 }
 
 async function loadSendersAndRules() {
-  if (!getToken()) return;
+  if (!hasAuth()) return;
   try {
     const [sendersResp, rulesResp] = await Promise.all([
       apiFetch("/v1/mail/senders?category=noise&limit=30"),
@@ -1145,7 +1167,7 @@ function pollSyncJob(jobId) {
 // ---------- Tab 2: Jobs ----------
 
 async function loadJobs() {
-  if (!getToken()) return;
+  if (!hasAuth()) return;
   try {
     const [regResp, runsResp] = await Promise.all([
       apiFetch("/v1/jobs"),
@@ -1283,7 +1305,7 @@ function renderJobs() {
 // ---------- Tab 3: Activity (Approvals & Audit Log) ----------
 
 async function refreshPendingBadge() {
-  if (!getToken()) return;
+  if (!hasAuth()) return;
   try {
     const data = await apiFetch("/v1/approvals?status=pending&limit=50", { skipAuthPrompt: true });
     const count = (data.approvals || []).length;
@@ -1295,7 +1317,7 @@ async function refreshPendingBadge() {
 }
 
 async function loadActivity() {
-  if (!getToken()) return;
+  if (!hasAuth()) return;
   try {
     const [approvalsResp, auditResp] = await Promise.all([
       apiFetch("/v1/approvals?limit=50"),
@@ -1465,7 +1487,7 @@ function closeDrawer() {
 }
 
 async function loadConversations() {
-  if (!getToken()) return;
+  if (!hasAuth()) return;
   try {
     const data = await apiFetch("/v1/conversations?limit=50");
     state.chat.conversations = data.conversations || [];
@@ -1634,7 +1656,7 @@ async function handleChatSubmit(event) {
   if (state.chat.streaming) return;
   const text = ui.chatInput.value.trim();
   if (!text) return;
-  if (!getToken()) {
+  if (!hasAuth()) {
     openTokenModal("Enter your Atrium Bearer token to start chatting.");
     return;
   }
@@ -1724,7 +1746,7 @@ async function handleChatSubmit(event) {
 
 async function refreshAll() {
   await Promise.all([checkHealth(), refreshPendingBadge()]);
-  if (getToken()) {
+  if (hasAuth()) {
     await loadInbox();
     if (state.activeTab === "jobs") await loadJobs();
     if (state.activeTab === "activity") await loadActivity();
@@ -1844,7 +1866,7 @@ async function init() {
   registerServiceWorker();
   await checkHealth();
 
-  if (!getToken()) {
+  if (!hasAuth()) {
     renderInboxEmpty("Connect to Atrium", "Enter your Bearer token to view your Inbox, Jobs, Activity, and Chat.");
     openTokenModal("Welcome to Atrium. Enter your Bearer token to get started.");
     return;

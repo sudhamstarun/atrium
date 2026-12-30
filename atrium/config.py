@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     keyring_enabled: bool = True
     api_token: str | None = None
 
+    # Optional Tailscale Serve identity header trust for /v1/* & /health (never /mcp).
+    # Only honored when arriving over loopback from `tailscale serve` without an Authorization header.
+    tailscale_auth_enabled: bool = False
+    tailscale_allowed_logins: str = ""
+
     # MCP server
     mcp_enabled: bool = True
 

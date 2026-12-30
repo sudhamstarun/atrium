@@ -10,12 +10,23 @@ export function setUnauthorizedHandler(fn) {
   _onUnauthorized = typeof fn === "function" ? fn : null;
 }
 
+export function normalizeToken(raw) {
+  let trimmed = (raw || "").trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (trimmed.toLowerCase().startsWith("bearer ")) {
+    trimmed = trimmed.slice(7).trim();
+  }
+  return trimmed;
+}
+
 export function getToken() {
   const current = localStorage.getItem(TOKEN_KEY);
-  if (current && current.trim()) return current.trim();
+  if (current && current.trim()) return normalizeToken(current);
   const legacy = localStorage.getItem(LEGACY_TOKEN_KEY);
   if (legacy && legacy.trim()) {
-    const trimmed = legacy.trim();
+    const trimmed = normalizeToken(legacy);
     localStorage.setItem(TOKEN_KEY, trimmed);
     return trimmed;
   }
@@ -23,7 +34,7 @@ export function getToken() {
 }
 
 export function setToken(token) {
-  const trimmed = (token || "").trim();
+  const trimmed = normalizeToken(token);
   if (trimmed) {
     localStorage.setItem(TOKEN_KEY, trimmed);
     localStorage.removeItem(LEGACY_TOKEN_KEY);

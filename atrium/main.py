@@ -131,7 +131,12 @@ def create_app(
         description="Private, local-first personal AI home hub (Phase 2 agent-ready backend).",
         lifespan=lifespan,
     )
-    app.add_middleware(BearerAuthMiddleware, protected_prefixes=("/v1", "/mcp"))
+    app.add_middleware(
+        BearerAuthMiddleware,
+        protected_prefixes=("/v1", "/mcp"),
+        tailscale_auth_enabled=cfg.tailscale_auth_enabled,
+        tailscale_allowed_logins=cfg.tailscale_allowed_logins,
+    )
     app.mount("/static", StaticFiles(directory=str(ui.STATIC_DIR)), name="static")
 
     app.include_router(health.router)

@@ -29,6 +29,11 @@ async def health(request: Request) -> dict[str, Any]:
 
     if getattr(request.state, "authenticated", False):
         registry = request.app.state.registry
+        payload["authenticated"] = True
+        payload["auth_method"] = getattr(request.state, "auth_method", "bearer")
+        auth_user = getattr(request.state, "auth_user", None)
+        if auth_user:
+            payload["auth_user"] = auth_user
         payload["ollama"] = ollama
         payload["loaded_models"] = ollama["loaded_models"]
         payload["queue_depth"] = llm.queue_status()
