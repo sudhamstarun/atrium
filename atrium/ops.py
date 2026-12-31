@@ -1,7 +1,7 @@
 """Lifecycle helpers for starting, stopping, and inspecting the full Atrium stack.
 
 Coordinates:
-  - Ollama (`llm-ctl on` / `llm-ctl off`) on 127.0.0.1:11434
+  - Local or remote LLM backend (Splash, remote Mac Studio, or Ollama via `llm-ctl`)
   - Atrium FastAPI server (strictly 127.0.0.1:8000, detached with PID + log file)
   - Tailscale Serve private HTTPS proxy (`tailscale serve --bg 8000` / `--https=443 off`)
 """
@@ -19,7 +19,8 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlparse
 
 from atrium.config import Settings
 from atrium.core.secrets import build_secret_store
@@ -44,6 +45,10 @@ def _find_binary(name: str, extra_paths: tuple[str, ...] = ()) -> str | None:
 
 def find_llm_ctl() -> str | None:
     return _find_binary("llm-ctl", ("~/.local/bin/llm-ctl",))
+
+
+def find_hearth() -> str | None:
+    return _find_binary("hearth", ("~/.local/bin/hearth",))
 
 
 def find_tailscale() -> str | None:
@@ -93,14 +98,86 @@ def _read_pid_file() -> int | None:
     return pid if _pid_alive(pid) else None
 
 
-def _http_get_json(url: str, timeout: float = 2.0) -> dict[str, Any] | None:
+def _http_get_json(
+    url: str,
+    timeout: float = 2.0,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    req = urllib.request.Request(url, headers=headers or {})
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status == 200:
                 return json.loads(resp.read().decode("utf-8"))
     except (OSError, urllib.error.URLError, ValueError):
         return None
     return None
+
+
+def _split_base_url(base_url: str) -> tuple[str, str]:
+    cleaned = base_url.rstrip("/")
+    if cleaned.endswith("/v1"):
+        return cleaned[:-3], cleaned
+    return cleaned, f"{cleaned}/v1"
+
+
+def _llm_lifecycle_mode(cfg: Settings) -> Literal["hearth", "llm-ctl", "external"]:
+    if cfg.llm_lifecycle in ("hearth", "llm-ctl", "external"):
+        return cfg.llm_lifecycle
+    root_url, _ = _split_base_url(cfg.effective_llm_base_url)
+    host = urlparse(root_url).hostname
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if cfg.effective_llm_provider == "ollama" and is_loopback:
+        return "llm-ctl"
+    return "external"
+
+
+def _probe_llm(cfg: Settings) -> dict[str, Any]:
+    base_url = cfg.effective_llm_base_url
+    root_url, v1_url = _split_base_url(base_url)
+    lifecycle = _llm_lifecycle_mode(cfg)
+    headers: dict[str, str] = {}
+    if cfg.llm_api_key and cfg.llm_api_key.strip():
+        headers["Authorization"] = f"Bearer {cfg.llm_api_key.strip()}"
+
+    models_payload = _http_get_json(f"{v1_url}/models", timeout=1.5, headers=headers)
+    if models_payload is None:
+        return {
+            "url": base_url,
+            "running": False,
+            "models": [],
+            "available_count": 0,
+            "lifecycle": lifecycle,
+        }
+
+    raw_data = models_payload.get("data", [])
+    items = [m for m in raw_data if isinstance(m, dict)] if isinstance(raw_data, list) else []
+    # Skip Splash alias entries (carrying `root`) so aliases are not double-counted.
+    primary_items = [m for m in items if not m.get("root")] or items
+    available_ids = [
+        str(m.get("id") or m.get("name"))
+        for m in primary_items
+        if (m.get("id") or m.get("name"))
+    ]
+
+    loaded_models: list[str] = []
+    if cfg.effective_llm_provider == "ollama" or lifecycle == "llm-ctl":
+        ollama_ps = _http_get_json(f"{root_url}/api/ps", timeout=1.5, headers=headers)
+        if ollama_ps is not None:
+            loaded_models = [
+                str(m.get("name") or m.get("model"))
+                for m in ollama_ps.get("models", [])
+                if isinstance(m, dict) and (m.get("name") or m.get("model"))
+            ]
+    else:
+        loaded_models = available_ids
+
+    return {
+        "url": base_url,
+        "running": True,
+        "models": loaded_models,
+        "available_count": len(available_ids),
+        "lifecycle": lifecycle,
+    }
 
 
 def _tailscale_serve_url() -> str | None:
@@ -171,13 +248,7 @@ def get_status(
     managed_pid = _read_pid_file()
     atrium_health = _http_get_json(health_url, timeout=1.5) if atrium_pids else None
 
-    ollama_url = cfg.ollama_url.rstrip("/")
-    ollama_ps = _http_get_json(f"{ollama_url}/api/ps", timeout=1.5)
-    ollama_models = (
-        [m.get("name") or m.get("model") for m in ollama_ps.get("models", [])]
-        if ollama_ps is not None
-        else []
-    )
+    llm = _probe_llm(cfg)
 
     if token_configured is None:
         token_configured = _is_token_configured(cfg)
@@ -188,9 +259,15 @@ def get_status(
         "atrium_pids": atrium_pids,
         "atrium_managed_pid": managed_pid,
         "atrium_health": atrium_health,
-        "ollama_url": ollama_url,
-        "ollama_running": ollama_ps is not None,
-        "ollama_loaded_models": ollama_models,
+        "llm_url": llm["url"],
+        "llm_running": llm["running"],
+        "llm_loaded_models": llm["models"],
+        "llm_available_models_count": llm["available_count"],
+        "llm_lifecycle": llm["lifecycle"],
+        # Backward-compatible aliases.
+        "ollama_url": llm["url"],
+        "ollama_running": llm["running"],
+        "ollama_loaded_models": llm["models"],
         "tailscale_installed": find_tailscale() is not None,
         "tailscale_serve_url": _tailscale_serve_url(),
         "wired_limit_mb": _wired_limit_mb(),
@@ -207,12 +284,16 @@ def print_status(status: dict[str, Any]) -> None:
     else:
         print(f"Atrium:    OFF ({status['atrium_url']})")
 
-    # Ollama
-    if status["ollama_running"]:
-        models = ", ".join(status["ollama_loaded_models"]) or "none loaded"
-        print(f"Ollama:    ON  ({status['ollama_url']}, models={models})")
+    # LLM backend
+    llm_url = status.get("llm_url", status.get("ollama_url", ""))
+    llm_running = status.get("llm_running", status.get("ollama_running", False))
+    llm_models = status.get("llm_loaded_models", status.get("ollama_loaded_models", []))
+    lifecycle = status.get("llm_lifecycle", "llm-ctl")
+    if llm_running:
+        models = ", ".join(llm_models) or "none loaded"
+        print(f"LLM:       ON  ({llm_url}, models={models})")
     else:
-        print(f"Ollama:    OFF ({status['ollama_url']})")
+        print(f"LLM:       OFF ({llm_url}, lifecycle={lifecycle})")
 
     # Tailscale Serve
     ts_url = status["tailscale_serve_url"]
@@ -238,7 +319,7 @@ def stack_up(
     with_tailscale: bool = True,
     settings: Settings | None = None,
 ) -> int:
-    """Start Ollama (`llm-ctl on`), Atrium (detached on 127.0.0.1), and Tailscale Serve."""
+    """Start the configured LLM backend (`hearth` / `llm-ctl`), Atrium, and Tailscale Serve."""
     cfg = settings or Settings()
 
     token_configured = _is_token_configured(cfg)
@@ -249,12 +330,24 @@ def stack_up(
             file=sys.stderr,
         )
 
-    # 1. Start Ollama via llm-ctl
+    # 1. Start or check the configured LLM backend
     if with_llm:
-        ollama_ps = _http_get_json(f"{cfg.ollama_url.rstrip('/')}/api/ps", timeout=1.5)
-        if ollama_ps is not None:
-            print(f"Ollama already running at {cfg.ollama_url}.")
-        else:
+        llm = _probe_llm(cfg)
+        if llm["running"] and not (profile and llm["lifecycle"] in ("hearth", "llm-ctl")):
+            print(f"LLM server already reachable at {llm['url']}.")
+        elif llm["lifecycle"] == "hearth":
+            hearth = find_hearth()
+            if not hearth:
+                print("Error: `hearth` not found. Start Splash manually or pass --no-llm.", file=sys.stderr)
+                return 1
+            cmd = [hearth, "start"]
+            if profile:
+                cmd.extend(["--profile", profile])
+            print(f"Starting Splash ({' '.join(cmd)})...")
+            rc = subprocess.call(cmd)
+            if rc != 0:
+                return rc
+        elif llm["lifecycle"] == "llm-ctl":
             llm_ctl = find_llm_ctl()
             if not llm_ctl:
                 print("Error: `llm-ctl` not found. Start Ollama manually or pass --no-llm.", file=sys.stderr)
@@ -266,6 +359,12 @@ def stack_up(
             rc = subprocess.call(cmd)
             if rc != 0:
                 return rc
+        else:
+            print(
+                f"Warning: External LLM server at {llm['url']} is not reachable. "
+                "Start it separately (e.g. `splash serve --port 8080 ...`).",
+                file=sys.stderr,
+            )
 
     # 2. Start Atrium detached on loopback
     existing_pids = _port_listener_pids(cfg.port)
@@ -323,7 +422,7 @@ def stack_down(
     with_tailscale: bool = True,
     settings: Settings | None = None,
 ) -> int:
-    """Stop Tailscale Serve, Atrium, and Ollama (`llm-ctl off`) cleanly."""
+    """Stop Tailscale Serve, Atrium, and the managed LLM backend (`hearth` / `llm-ctl`)."""
     cfg = settings or Settings()
 
     # 1. Disable Tailscale Serve
@@ -360,14 +459,28 @@ def stack_down(
     if PID_FILE.exists():
         PID_FILE.unlink()
 
-    # 3. Stop Ollama via llm-ctl
+    # 3. Stop the managed LLM backend when configured
     if with_llm:
-        llm_ctl = find_llm_ctl()
-        if llm_ctl:
-            print("Stopping Ollama (`llm-ctl off`)...")
-            subprocess.call([llm_ctl, "off"])
+        lifecycle = _llm_lifecycle_mode(cfg)
+        if lifecycle == "hearth":
+            hearth = find_hearth()
+            if hearth:
+                print("Stopping Splash (`hearth stop`)...")
+                subprocess.call([hearth, "stop"])
+            else:
+                print("`hearth` not found; skipping Splash shutdown.")
+        elif lifecycle == "llm-ctl":
+            llm_ctl = find_llm_ctl()
+            if llm_ctl:
+                print("Stopping Ollama (`llm-ctl off`)...")
+                subprocess.call([llm_ctl, "off"])
+            else:
+                print("`llm-ctl` not found; skipping Ollama shutdown.")
         else:
-            print("`llm-ctl` not found; skipping Ollama shutdown.")
+            print(
+                f"LLM backend is externally managed ({cfg.effective_llm_base_url}); "
+                "skipping shutdown."
+            )
 
     print("")
     print_status(get_status(cfg))

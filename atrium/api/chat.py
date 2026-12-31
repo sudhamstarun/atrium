@@ -20,8 +20,8 @@ from atrium.core.auth import (
 )
 from atrium.core.db import Database, new_id, utc_now_iso
 from atrium.core.llm import (
-    OllamaRequestError,
-    OllamaUnavailableError,
+    LLMRequestError,
+    LLMUnavailableError,
     Priority,
     StreamResult,
 )
@@ -173,7 +173,7 @@ async def chat(request: Request, body: ChatRequest) -> EventSourceResponse:
     tools_schema = registry.openai_tools() if body.enable_tools else None
 
     # Advance turn 0 until the first event arrives BEFORE starting SSE so that
-    # unreachable Ollama surfaces cleanly as HTTP 503.
+    # an unreachable LLM server surfaces cleanly as HTTP 503.
     first_stream = llm.stream_chat_completion(
         model=model,
         messages=openai_messages,
@@ -184,39 +184,44 @@ async def chat(request: Request, body: ChatRequest) -> EventSourceResponse:
         first_event = await first_stream.__anext__()
     except StopAsyncIteration:
         first_event = {"type": "result", "result": StreamResult(finish_reason="stop")}
-    except OllamaUnavailableError as exc:
+    except LLMUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except OllamaRequestError as exc:
+    except LLMRequestError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    # Persist conversation & user turn now that Ollama accepted the request.
-    if is_new_conversation:
-        now = utc_now_iso()
-        title = body.message.strip().splitlines()[0][:80]
-        await db.execute(
-            """
-            INSERT INTO conversations (id, user_id, title, model, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (conversation_id, principal.user_id, title, model, now, now),
-        )
+    # Persist conversation & user turn now that the LLM server accepted the request.
+    # Ensure `first_stream` is closed (releasing the GPU slot) if any DB write fails.
+    try:
+        if is_new_conversation:
+            now = utc_now_iso()
+            title = body.message.strip().splitlines()[0][:80]
+            await db.execute(
+                """
+                INSERT INTO conversations (id, user_id, title, model, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (conversation_id, principal.user_id, title, model, now, now),
+            )
+            await _append_message(
+                db,
+                conversation_id=conversation_id,
+                seq=next_seq,
+                role="system",
+                content=openai_messages[0]["content"],
+            )
+            next_seq += 1
+
         await _append_message(
             db,
             conversation_id=conversation_id,
             seq=next_seq,
-            role="system",
-            content=openai_messages[0]["content"],
+            role="user",
+            content=body.message,
         )
         next_seq += 1
-
-    await _append_message(
-        db,
-        conversation_id=conversation_id,
-        seq=next_seq,
-        role="user",
-        content=body.message,
-    )
-    next_seq += 1
+    except BaseException:
+        await first_stream.aclose()
+        raise
 
     async def event_generator() -> AsyncIterator[dict[str, str]]:
         nonlocal next_seq
@@ -452,21 +457,21 @@ async def chat(request: Request, body: ChatRequest) -> EventSourceResponse:
                     "conversation_id": conversation_id,
                 },
             )
-        except OllamaUnavailableError as exc:
+        except LLMUnavailableError as exc:
             yield _sse_event(
                 "error",
                 {
-                    "code": "ollama_unavailable",
+                    "code": "llm_unavailable",
                     "message": str(exc),
                     "recoverable": True,
                     "conversation_id": conversation_id,
                 },
             )
-        except OllamaRequestError as exc:
+        except LLMRequestError as exc:
             yield _sse_event(
                 "error",
                 {
-                    "code": "ollama_error",
+                    "code": "llm_error",
                     "message": str(exc),
                     "recoverable": False,
                     "conversation_id": conversation_id,

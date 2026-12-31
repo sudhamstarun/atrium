@@ -527,9 +527,9 @@ def main(argv: list[str] | None = None) -> int:
     u_tok_p.add_argument("--expires-days", type=int)
     u_tok_p.set_defaults(func=lambda a: asyncio.run(_user_token_create(a)))
 
-    up_p = sub.add_parser("up", help="Start Ollama (llm-ctl), Atrium, and Tailscale Serve.")
-    up_p.add_argument("--profile", choices=["max", "balanced", "safe"], help="llm-ctl profile.")
-    up_p.add_argument("--no-llm", action="store_true", help="Skip starting Ollama via llm-ctl.")
+    up_p = sub.add_parser("up", help="Start the LLM backend (hearth or llm-ctl), Atrium, and Tailscale Serve.")
+    up_p.add_argument("--profile", choices=["max", "balanced", "safe"], help="GPU memory profile (hearth or llm-ctl).")
+    up_p.add_argument("--no-llm", action="store_true", help="Skip checking or starting the LLM backend.")
     up_p.add_argument("--no-tailscale", action="store_true", help="Skip enabling Tailscale Serve.")
     up_p.set_defaults(
         func=lambda args: stack_up(
@@ -539,8 +539,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
 
-    down_p = sub.add_parser("down", help="Stop Tailscale Serve, Atrium, and Ollama (llm-ctl).")
-    down_p.add_argument("--keep-llm", action="store_true", help="Leave Ollama running.")
+    down_p = sub.add_parser("down", help="Stop Tailscale Serve, Atrium, and the LLM backend (hearth or llm-ctl).")
+    down_p.add_argument("--keep-llm", action="store_true", help="Leave the LLM backend running.")
     down_p.add_argument("--keep-tailscale", action="store_true", help="Leave Tailscale Serve enabled.")
     down_p.set_defaults(
         func=lambda args: stack_down(
@@ -549,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
 
-    status_p = sub.add_parser("status", help="Show status of Atrium, Ollama, and Tailscale Serve.")
+    status_p = sub.add_parser("status", help="Show status of Atrium, the LLM backend, and Tailscale Serve.")
     status_p.set_defaults(func=lambda _args: (print_status(get_status()), 0)[1])
 
     args = parser.parse_args(argv)

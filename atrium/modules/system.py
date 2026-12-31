@@ -15,7 +15,7 @@ class SystemModule(AtriumModule):
     """Reference module proving end-to-end tool registration and execution."""
 
     name = "system"
-    description = "Read-only host clock, uptime, memory/disk, and Ollama status tools."
+    description = "Read-only host clock, uptime, memory/disk, and LLM status tools."
 
     def __init__(self, llm: LLMClient, started_at_monotonic: float) -> None:
         self._llm = llm
@@ -27,7 +27,7 @@ class SystemModule(AtriumModule):
                 module=self.name,
                 name="get_server_status",
                 description=(
-                    "Return Atrium server uptime, Ollama reachability, currently loaded "
+                    "Return Atrium server uptime, LLM backend reachability, currently loaded "
                     "models, GPU queue depth, and Mac memory/disk summary."
                 ),
                 parameters={
@@ -62,17 +62,19 @@ class SystemModule(AtriumModule):
             ResourceDef(
                 uri="atrium://system/status",
                 name="System Status",
-                description="Current Atrium uptime, host memory/disk summary, Ollama status, and GPU queue depth.",
+                description="Current Atrium uptime, host memory/disk summary, LLM status, and GPU queue depth.",
                 handler=lambda: self._get_server_status({}),
             )
         ]
 
     async def _get_server_status(self, _args: dict[str, Any]) -> dict[str, Any]:
-        ollama = await self._llm.health_probe()
+        probe = await self._llm.health_probe()
         return {
-            "status": "ok" if ollama["reachable"] else "degraded",
+            "status": "ok" if probe["reachable"] else "degraded",
             "host": get_host_summary(self._started_at_monotonic),
-            "ollama": ollama,
+            "llm": probe,
+            # Backward-compatible alias.
+            "ollama": probe,
             "queue_depth": self._llm.queue_status(),
         }
 

@@ -50,8 +50,11 @@ def create_app(
         secrets = secret_store or build_secret_store(cfg)
 
         llm = LLMClient(
-            base_url=cfg.ollama_url,
-            timeout_seconds=cfg.ollama_timeout_seconds,
+            base_url=cfg.effective_llm_base_url,
+            timeout_seconds=cfg.effective_llm_timeout_seconds,
+            api_key=cfg.llm_api_key,
+            provider=cfg.effective_llm_provider,
+            max_concurrency=cfg.llm_max_concurrency,
             transport=llm_transport,
         )
         await llm.start()

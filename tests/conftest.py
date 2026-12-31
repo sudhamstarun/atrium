@@ -53,6 +53,12 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "secrets_backend": "env",
         "api_token": TEST_TOKEN,
         "keyring_enabled": False,
+        "llm_provider": "auto",
+        "llm_base_url": None,
+        "llm_api_key": None,
+        "llm_timeout_seconds": None,
+        "llm_max_concurrency": 1,
+        "llm_lifecycle": "auto",
         "ollama_url": "http://127.0.0.1:11434",
         "model": "qwen4:latest",
         "fast_model": "gemma4:e4b",
@@ -94,6 +100,17 @@ def make_ollama_transport(
             return httpx.Response(200, json={"models": ps_models})
         if path == "/api/tags":
             return httpx.Response(200, json={"models": tag_models})
+        if path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {"id": m.get("name") or m.get("model"), "object": "model"}
+                        for m in tag_models
+                    ],
+                },
+            )
         if path == "/v1/chat/completions" and chat_handler is not None:
             return chat_handler(request)
         if path == "/api/chat" and chat_handler is not None:
@@ -123,6 +140,40 @@ def make_ollama_transport(
                     json={"message": {"role": "assistant", "content": "".join(parts)}, "done": True},
                 )
             return resp
+        return httpx.Response(404, json={"error": f"Unhandled mock path: {path}"})
+
+    return httpx.MockTransport(handler)
+
+
+def make_openai_transport(
+    *,
+    reachable: bool = True,
+    models: list[dict[str, Any]] | None = None,
+    expected_api_key: str | None = None,
+    chat_handler: Callable[[httpx.Request], httpx.Response] | None = None,
+) -> httpx.MockTransport:
+    """Create an httpx.MockTransport emulating Splash / OpenAI-only `/v1` endpoints."""
+    model_rows = (
+        models
+        if models is not None
+        else [{"id": "Qwen4-35B-A3B", "object": "model"}]
+    )
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if not reachable:
+            raise httpx.ConnectError("Connection refused", request=request)
+        if expected_api_key:
+            auth = request.headers.get("authorization", "")
+            if auth != f"Bearer {expected_api_key}":
+                return httpx.Response(401, json={"error": "unauthorized"})
+        path = request.url.path
+        if path == "/v1/models":
+            return httpx.Response(200, json={"object": "list", "data": model_rows})
+        if path == "/v1/chat/completions" and chat_handler is not None:
+            return chat_handler(request)
+        # Explicitly return 404 on Ollama-only endpoints.
+        if path in ("/api/ps", "/api/tags", "/api/chat"):
+            return httpx.Response(404, json={"error": f"Not supported: {path}"})
         return httpx.Response(404, json={"error": f"Unhandled mock path: {path}"})
 
     return httpx.MockTransport(handler)

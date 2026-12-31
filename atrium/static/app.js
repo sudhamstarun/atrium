@@ -929,7 +929,8 @@ async function checkHealth() {
       ui.tokenBtn.textContent = "Token";
       ui.tokenBtn.title = "Bearer Token Settings";
     }
-    const isOk = data.status === "ok" && data.ollama_reachable;
+    const llmReachable = data.llm_reachable ?? data.ollama_reachable;
+    const isOk = data.status === "ok" && llmReachable;
     ui.healthDot.className = `dot ${isOk ? "ok" : "degraded"}`;
 
     const models = data.loaded_models || [];
@@ -937,10 +938,10 @@ async function checkHealth() {
       const m = models[0];
       const vram = m.size_vram ? ` · ${formatBytes(m.size_vram)}` : "";
       ui.healthLabel.textContent = `${m.name}${vram}`;
-    } else if (data.ollama_reachable) {
-      ui.healthLabel.textContent = "Ollama ready";
+    } else if (llmReachable) {
+      ui.healthLabel.textContent = "LLM ready";
     } else {
-      ui.healthLabel.textContent = "Ollama off";
+      ui.healthLabel.textContent = "LLM off";
     }
     if (!ui.statusModal.hidden) {
       renderStatusModal();
@@ -974,7 +975,7 @@ function renderStatusModal() {
     { className: "kv-grid" },
     el("div", { className: "kv-tile" }, el("div", { className: "kv-label", text: "Status" }), el("div", { className: "kv-value", text: d.status || "unknown" })),
     el("div", { className: "kv-tile" }, el("div", { className: "kv-label", text: "Uptime" }), el("div", { className: "kv-value", text: formatUptime(d.uptime_seconds) })),
-    el("div", { className: "kv-tile" }, el("div", { className: "kv-label", text: "Ollama" }), el("div", { className: "kv-value", text: d.ollama_reachable ? "Reachable" : "Unreachable" })),
+    el("div", { className: "kv-tile" }, el("div", { className: "kv-label", text: "LLM" }), el("div", { className: "kv-value", text: (d.llm_reachable ?? d.ollama_reachable) ? "Reachable" : "Unreachable" })),
     q
       ? el(
           "div",
@@ -2281,7 +2282,7 @@ function startNewChat() {
   ui.chatTitleLabel.textContent = "New conversation";
   clearEl(ui.chatMessages);
   ui.chatMessages.appendChild(
-    el("div", { className: "empty-state" }, el("strong", { text: "Ask Atrium anything" }), el("span", { text: "Uses your local Ollama model with MCP/Atrium tools." }))
+    el("div", { className: "empty-state" }, el("strong", { text: "Ask Atrium anything" }), el("span", { text: "Uses your configured LLM model with MCP/Atrium tools." }))
   );
   renderConversationList();
   closeDrawer();

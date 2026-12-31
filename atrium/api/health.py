@@ -18,13 +18,15 @@ async def health(request: Request) -> dict[str, Any]:
     started_at: float = request.app.state.started_at_monotonic
     uptime_seconds = round(time.monotonic() - started_at, 2)
 
-    ollama = await llm.health_probe()
-    status = "ok" if ollama["reachable"] else "degraded"
+    probe = await llm.health_probe()
+    status = "ok" if probe["reachable"] else "degraded"
 
     payload: dict[str, Any] = {
         "status": status,
         "uptime_seconds": uptime_seconds,
-        "ollama_reachable": ollama["reachable"],
+        "llm_reachable": probe["reachable"],
+        # Backward-compatible alias for existing clients.
+        "ollama_reachable": probe["reachable"],
     }
 
     if getattr(request.state, "authenticated", False):
@@ -39,8 +41,9 @@ async def health(request: Request) -> dict[str, Any]:
         # Detailed host/GPU diagnostics are strictly admin-only.
         if principal is None or principal.is_admin:
             registry = request.app.state.registry
-            payload["ollama"] = ollama
-            payload["loaded_models"] = ollama["loaded_models"]
+            payload["llm"] = probe
+            payload["ollama"] = probe
+            payload["loaded_models"] = probe["loaded_models"]
             payload["queue_depth"] = llm.queue_status()
             payload["host"] = get_host_summary(started_at)
             payload["modules"] = [m["name"] for m in registry.list_modules()]

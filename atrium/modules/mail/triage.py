@@ -317,7 +317,7 @@ async def retriage_stored_item(
         is_bulk=bool(item.get("is_bulk")),
         body_text=body_text,
     )
-    completion = await llm.complete_native_chat(
+    completion = await llm.complete_json(
         model=settings.fast_model,
         messages=[
             {"role": "system", "content": TRIAGE_SYSTEM_PROMPT},
@@ -325,7 +325,6 @@ async def retriage_stored_item(
         ],
         priority=Priority.HIGH,
         temperature=0.0,
-        format="json",
         think=settings.fast_model_think,
         num_ctx=settings.fast_model_num_ctx,
     )

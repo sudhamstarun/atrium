@@ -75,19 +75,18 @@ class JobContext:
         num_ctx: int | None = None,
         num_predict: int | None = None,
     ) -> StreamResult:
-        """Run a fast structured-JSON completion via Ollama native `/api/chat` on the LOW GPU lane.
+        """Run a fast structured-JSON completion on the LOW GPU lane.
 
-        Uses `settings.fast_model` (e.g. `gemma4:e4b`), `temperature=0.0`,
-        `think=settings.fast_model_think`, `format="json"`, and `num_ctx=settings.fast_model_num_ctx`.
+        Uses Ollama `/api/chat` when connected to Ollama, and OpenAI
+        `/v1/chat/completions` (`response_format=json_object`) otherwise.
         """
         effective_think = self.settings.fast_model_think if think is None else think
         effective_num_ctx = self.settings.fast_model_num_ctx if num_ctx is None else num_ctx
-        return await self.llm.complete_native_chat(
+        return await self.llm.complete_json(
             model=model or self.settings.fast_model,
             messages=messages,
             priority=Priority.LOW,
             temperature=temperature,
-            format="json",
             think=effective_think,
             num_ctx=effective_num_ctx,
             num_predict=num_predict,

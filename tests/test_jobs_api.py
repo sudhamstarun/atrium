@@ -123,6 +123,57 @@ async def test_complete_json_forwards_fast_model_think_false_and_response_format
     assert body["options"] == {"temperature": 0.0, "num_ctx": 4096}
 
 
+async def test_complete_json_uses_openai_endpoint_for_splash(make_client, tmp_path) -> None:
+    captured_reqs: list[tuple[str, dict]] = []
+
+    def chat_handler(request: httpx.Request) -> httpx.Response:
+        captured_reqs.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            },
+        )
+
+    from tests.conftest import make_openai_transport, make_settings
+
+    cfg = make_settings(
+        tmp_path,
+        llm_provider="openai",
+        llm_base_url="http://127.0.0.1:8080",
+        model="local",
+        fast_model="local",
+        fast_model_think=False,
+    )
+    mod = _TestJobsModule()
+    client, _ = await make_client(
+        settings=cfg,
+        extra_modules=[mod],
+        transport=make_openai_transport(chat_handler=chat_handler),
+    )
+
+    resp = await client.post("/v1/jobs/testjobs.classify/run", headers=AUTH_HEADERS)
+    assert resp.status_code == 202
+    job_id = resp.json()["job_id"]
+
+    for _ in range(50):
+        run = (await client.get(f"/v1/jobs/runs/{job_id}", headers=AUTH_HEADERS)).json()["run"]
+        if run["status"] == "succeeded":
+            break
+        await asyncio.sleep(0.01)
+
+    assert run["status"] == "succeeded"
+    assert len(captured_reqs) == 1
+    path, body = captured_reqs[0]
+    assert path == "/v1/chat/completions"
+    assert body["model"] == "local"
+    assert body["response_format"] == {"type": "json_object"}
+    assert body["reasoning_effort"] == "none"
+    assert "think" not in body
+    assert "options" not in body
+
+
 async def test_cancel_running_job_preserves_partial_progress(make_client) -> None:
     mod = _TestJobsModule()
     client, _ = await make_client(extra_modules=[mod])

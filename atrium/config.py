@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -26,12 +27,42 @@ class Settings(BaseSettings):
     port: int = Field(default=8000, ge=1, le=65535)
     allow_non_loopback_bind: bool = False
 
+    # Generic OpenAI-compatible LLM backend settings (Splash, Ollama, or remote Mac Studio).
+    llm_provider: Literal["auto", "openai", "ollama"] = "auto"
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
+    llm_timeout_seconds: float | None = Field(default=None, gt=0)
+    llm_max_concurrency: int = Field(default=1, ge=1, le=32)
+    llm_lifecycle: Literal["auto", "hearth", "llm-ctl", "external"] = "auto"
+
+    # Legacy Ollama settings (kept as backward-compatible defaults and fallbacks).
     ollama_url: str = "http://127.0.0.1:11434"
     model: str = "muse-glimmer:30b-mlx"
     fast_model: str = "gemma4:e4b"
     fast_model_think: bool = False
     fast_model_num_ctx: int = Field(default=4096, ge=512, le=65536)
     ollama_timeout_seconds: float = Field(default=120.0, gt=0)
+
+    @property
+    def effective_llm_base_url(self) -> str:
+        """Return the configured LLM base URL without a trailing slash."""
+        raw = (self.llm_base_url or "").strip() or self.ollama_url
+        return raw.rstrip("/")
+
+    @property
+    def effective_llm_timeout_seconds(self) -> float:
+        """Return the configured request timeout in seconds."""
+        if self.llm_timeout_seconds is not None:
+            return self.llm_timeout_seconds
+        return self.ollama_timeout_seconds
+
+    @property
+    def effective_llm_provider(self) -> Literal["openai", "ollama"]:
+        """Resolve the LLM provider, inferring Ollama only on default port 11434."""
+        if self.llm_provider != "auto":
+            return self.llm_provider
+        parsed = urlparse(self.effective_llm_base_url)
+        return "ollama" if parsed.port == 11434 else "openai"
 
     db_path: Path = _DEFAULT_DB_PATH
 
