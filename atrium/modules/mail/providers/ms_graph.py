@@ -335,14 +335,20 @@ class MsGraphMailProvider:
             headers["Content-Type"] = "application/json"
         return headers
 
+    def _read_scopes(self) -> list[str]:
+        return list(GRAPH_FILING_SCOPES if self.graph_scope_mode == "read_write" else GRAPH_READ_ONLY_SCOPES)
+
     async def _acquire_access_token(self, scopes: list[str] | None = None) -> str:
-        requested_scopes = list(scopes or GRAPH_READ_ONLY_SCOPES)
+        requested_scopes = list(scopes or self._read_scopes())
         try:
             client_id = await self.secret_store.get(self.client_id_ref)
             raw_cache = await self.secret_store.get(self.secret_ref)
         except SecretStoreError as exc:
             raise MailProviderError(f"Failed to read Microsoft credentials from SecretStore: {exc}") from exc
 
+        if client_id:
+            # Defensively strip stray terminal/control chars pasted into 1Password (e.g. \x1b\t).
+            client_id = "".join(ch for ch in client_id if ch.isprintable() and not ch.isspace())
         if not client_id:
             raise MailProviderError(
                 f"Missing Microsoft Entra client_id at {self.client_id_ref!r}."
@@ -372,6 +378,17 @@ class MsGraphMailProvider:
             scopes=requested_scopes,
             account=accounts[0],
         )
+        # Fallback for read calls only: if cached token only has Mail.Read (pre-upgrade), use Mail.Read.
+        if (
+            scopes is None
+            and (not result or "access_token" not in result)
+            and requested_scopes != GRAPH_READ_ONLY_SCOPES
+        ):
+            result = await asyncio.to_thread(
+                app.acquire_token_silent,
+                scopes=list(GRAPH_READ_ONLY_SCOPES),
+                account=accounts[0],
+            )
         if cache.has_state_changed:
             item_title = parse_op_item_title(self.secret_ref, f"Mail - {self.label}")
             await self.secret_store.put(
@@ -731,7 +748,7 @@ class MsGraphMailProvider:
         if not by_ext and not by_msgid:
             return []
 
-        access_token = await self._acquire_access_token(scopes=GRAPH_READ_ONLY_SCOPES)
+        access_token = await self._acquire_access_token()
         headers = self._headers(access_token)
         moves: list[FolderFeedbackMove] = []
         seen_item_ids: set[str] = set()
@@ -933,7 +950,7 @@ class MsGraphMailProvider:
         return None
 
     async def list_folders(self) -> list[FolderInfo]:
-        access_token = await self._acquire_access_token(scopes=GRAPH_READ_ONLY_SCOPES)
+        access_token = await self._acquire_access_token()
         headers = self._headers(access_token)
         folders: list[FolderInfo] = []
         async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
@@ -997,7 +1014,7 @@ class MsGraphMailProvider:
         flagged: bool | None = None,
         limit: int = 25,
     ) -> list[LiveMessageSummary]:
-        access_token = await self._acquire_access_token(scopes=GRAPH_READ_ONLY_SCOPES)
+        access_token = await self._acquire_access_token()
         headers = self._headers(access_token)
         top = max(1, min(int(limit), 100))
         sel = (
@@ -1119,7 +1136,7 @@ class MsGraphMailProvider:
         message_ref: str,
         max_body_chars: int = 8000,
     ) -> LiveMessageDetail:
-        access_token = await self._acquire_access_token(scopes=GRAPH_READ_ONLY_SCOPES)
+        access_token = await self._acquire_access_token()
         headers = self._headers(access_token, text_body=True)
         sel = (
             "id,internetMessageId,subject,from,replyTo,toRecipients,ccRecipients,"
@@ -1203,7 +1220,7 @@ class MsGraphMailProvider:
         message_ref: str,
         index: int,
     ) -> AttachmentPayload:
-        access_token = await self._acquire_access_token(scopes=GRAPH_READ_ONLY_SCOPES)
+        access_token = await self._acquire_access_token()
         headers = self._headers(access_token)
         async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
             url = f"{GRAPH_BASE_URL}/me/messages/{quote(message_ref, safe='')}/attachments"
@@ -1432,7 +1449,7 @@ class MsGraphMailProvider:
     # --- Layer 2 Helpers: Sent Contacts & Draft Drop-Box ---
 
     async def fetch_sent_contacts(self, *, limit: int = 200) -> list[SentContactEntry]:
-        access_token = await self._acquire_access_token(scopes=GRAPH_READ_ONLY_SCOPES)
+        access_token = await self._acquire_access_token()
         headers = self._headers(access_token)
         self_low = self.email_address.strip().lower()
         entries: list[SentContactEntry] = []
@@ -1480,7 +1497,7 @@ class MsGraphMailProvider:
         return entries
 
     async def list_draft_trigger_messages(self, *, folder: str = "Atrium/Draft") -> list[DraftTriggerMessage]:
-        access_token = await self._acquire_access_token(scopes=GRAPH_READ_ONLY_SCOPES)
+        access_token = await self._acquire_access_token()
         headers = self._headers(access_token)
         async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
             fid = await self._resolve_folder_path(client, headers, folder, create=False)

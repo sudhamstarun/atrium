@@ -329,6 +329,9 @@ async def apply_filing_for_item(
                 await _persist_account_filing_meta(db, account, master_categories_synced=True)
             except Exception as exc:
                 logger.warning("Could not sync Outlook master categories for %s: %s", account["label"], exc)
+                if "403" in str(exc) or "ErrorAccessDenied" in str(exc):
+                    # Missing MailboxSettings.ReadWrite; don't retry on every single message.
+                    await _persist_account_filing_meta(db, account, master_categories_synced=True)
 
         result: FilingResult | None = await apply_fn(
             external_id=str(item["external_id"]),

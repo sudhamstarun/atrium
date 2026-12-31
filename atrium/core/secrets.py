@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import time
+import weakref
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -64,6 +65,25 @@ class SecretStore(Protocol):
     ) -> str:
         """Create or update a secret field and return its canonical `op://` reference."""
         ...
+
+
+_OP_PUT_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_op_put_lock(vault: str, item_title: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    bucket = _OP_PUT_LOCKS.get(loop)
+    if bucket is None:
+        bucket = {}
+        _OP_PUT_LOCKS[loop] = bucket
+    key = (vault, item_title)
+    lock = bucket.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        bucket[key] = lock
+    return lock
 
 
 class OnePasswordSecretStore:
@@ -189,73 +209,82 @@ class OnePasswordSecretStore:
         category: str = "API Credential",
     ) -> str:
         ref = format_op_ref(self.vault, item_title, field)
-        # Check if item already exists so we edit in place rather than creating duplicates.
-        rc_get, out_get, err_get = await self._run_op(
-            ["item", "get", item_title, "--vault", self.vault, "--format", "json"]
-        )
-        if rc_get == 0:
-            try:
-                item_doc = json.loads(out_get)
-            except json.JSONDecodeError as exc:
-                raise SecretStoreError(
-                    f"op item get returned invalid JSON for {item_title!r}: {exc}"
-                ) from exc
+        async with _get_op_put_lock(self.vault, item_title):
+            last_err = ""
+            for attempt in range(2):
+                # Check if item already exists so we edit in place rather than creating duplicates.
+                rc_get, out_get, err_get = await self._run_op(
+                    ["item", "get", item_title, "--vault", self.vault, "--format", "json"]
+                )
+                if rc_get == 0:
+                    try:
+                        item_doc = json.loads(out_get)
+                    except json.JSONDecodeError as exc:
+                        raise SecretStoreError(
+                            f"op item get returned invalid JSON for {item_title!r}: {exc}"
+                        ) from exc
 
-            fields = item_doc.setdefault("fields", [])
-            updated = False
-            for entry in fields:
-                if entry.get("label") == field or entry.get("id") == field:
-                    entry["value"] = value
-                    updated = True
-                    break
-            if not updated:
-                fields.append(
-                    {
+                    fields = item_doc.setdefault("fields", [])
+                    updated = False
+                    for entry in fields:
+                        if entry.get("label") == field or entry.get("id") == field:
+                            entry["value"] = value
+                            updated = True
+                            break
+                    if not updated:
+                        fields.append(
+                            {
+                                "id": field,
+                                "label": field,
+                                "type": "CONCEALED",
+                                "value": value,
+                            }
+                        )
+
+                    # Pipe updated item JSON over stdin so secrets never appear on CLI argv.
+                    rc, _, stderr = await self._run_op(
+                        ["item", "edit", item_title, "--vault", self.vault],
+                        stdin_bytes=json.dumps(item_doc).encode("utf-8"),
+                    )
+                    if rc == 0:
+                        break
+                    last_err = f"op item edit failed for {item_title!r}.{field}: {stderr or f'exit {rc}'}"
+                    if attempt == 0 and "(409)" in (stderr or ""):
+                        await asyncio.sleep(0.5)
+                        continue
+                    raise SecretStoreError(last_err)
+                elif self._is_not_found_error(err_get):
+                    # Pipe item JSON template via stdin (`-` required by op CLI v2) so secrets
+                    # are never passed on CLI argv.
+                    category_key = category.upper().replace(" ", "_")
+                    field_doc: dict[str, str] = {
                         "id": field,
                         "label": field,
                         "type": "CONCEALED",
                         "value": value,
                     }
-                )
-
-            # Pipe updated item JSON over stdin so secrets never appear on CLI argv.
-            rc, _, stderr = await self._run_op(
-                ["item", "edit", item_title, "--vault", self.vault],
-                stdin_bytes=json.dumps(item_doc).encode("utf-8"),
-            )
-            if rc != 0:
-                raise SecretStoreError(
-                    f"op item edit failed for {item_title!r}.{field}: {stderr or f'exit {rc}'}"
-                )
-        elif self._is_not_found_error(err_get):
-            # Pipe item JSON template via stdin (`-` required by op CLI v2) so secrets
-            # are never passed on CLI argv.
-            category_key = category.upper().replace(" ", "_")
-            field_doc: dict[str, str] = {
-                "id": field,
-                "label": field,
-                "type": "CONCEALED",
-                "value": value,
-            }
-            if category_key == "PASSWORD" and field == "password":
-                field_doc["purpose"] = "PASSWORD"
-            template = {
-                "title": item_title,
-                "category": category_key,
-                "fields": [field_doc],
-            }
-            rc, _, stderr = await self._run_op(
-                ["item", "create", "-", "--vault", self.vault],
-                stdin_bytes=json.dumps(template).encode("utf-8"),
-            )
-            if rc != 0:
-                raise SecretStoreError(
-                    f"op item create failed for {item_title!r}: {stderr or f'exit {rc}'}"
-                )
-        else:
-            raise SecretStoreError(
-                f"op item get failed for {item_title!r}: {err_get or f'exit {rc_get}'}"
-            )
+                    if category_key == "PASSWORD" and field == "password":
+                        field_doc["purpose"] = "PASSWORD"
+                    template = {
+                        "title": item_title,
+                        "category": category_key,
+                        "fields": [field_doc],
+                    }
+                    rc, _, stderr = await self._run_op(
+                        ["item", "create", "-", "--vault", self.vault],
+                        stdin_bytes=json.dumps(template).encode("utf-8"),
+                    )
+                    if rc == 0:
+                        break
+                    last_err = f"op item create failed for {item_title!r}: {stderr or f'exit {rc}'}"
+                    if attempt == 0 and "(409)" in (stderr or ""):
+                        await asyncio.sleep(0.5)
+                        continue
+                    raise SecretStoreError(last_err)
+                else:
+                    raise SecretStoreError(
+                        f"op item get failed for {item_title!r}: {err_get or f'exit {rc_get}'}"
+                    )
 
         if self.cache_ttl_seconds > 0:
             self._cache[ref] = (time.monotonic() + self.cache_ttl_seconds, value)
