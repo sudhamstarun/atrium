@@ -65,7 +65,22 @@ async def approve_item(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Approval {approval_id!r} not found.")
-    return {"approval": updated}
+
+    execution = None
+    registry = getattr(request.app.state, "registry", None)
+    if registry is not None:
+        execution = await registry.execute_approved_tool(
+            updated["action"],
+            updated.get("payload") or {},
+            db=db,
+            actor=req.decided_by or principal.actor,
+            approval_id=updated["id"],
+            user_id=principal.user_id,
+        )
+    response: dict[str, Any] = {"approval": updated}
+    if execution is not None:
+        response["execution"] = execution
+    return response
 
 
 @router.post("/{approval_id}/reject")

@@ -148,28 +148,28 @@ async def test_full_rest_and_mcp_tenancy_isolation_between_alice_and_bob(make_cl
     assert "alice.event" not in bob_audit_actions
 
     # ---- MCP isolation checks ----
+    mcp_accts_bob = json.loads(
+        (
+            await client.post(
+                "/mcp",
+                headers=bob_hdrs,
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mail.list_accounts", "arguments": {}}},
+            )
+        ).json()["result"]["content"][0]["text"]
+    )
+    assert [a["email_address"] for a in mcp_accts_bob["accounts"]] == ["bob@gmail.com"]
+
     mcp_digest_bob = json.loads(
         (
             await client.post(
                 "/mcp",
                 headers=bob_hdrs,
-                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mail.get_digest", "arguments": {}}},
+                json={"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": "atrium://mail/digest"}},
             )
-        ).json()["result"]["content"][0]["text"]
+        ).json()["result"]["contents"][0]["text"]
     )
     assert [i["id"] for i in mcp_digest_bob["top_items"]] == ["mail-bob"]
     assert "Alice" not in json.dumps(mcp_digest_bob)
-
-    mcp_search_bob = json.loads(
-        (
-            await client.post(
-                "/mcp",
-                headers=bob_hdrs,
-                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mail.search_items", "arguments": {"query": "Alice"}}},
-            )
-        ).json()["result"]["content"][0]["text"]
-    )
-    assert mcp_search_bob["count"] == 0
 
     mcp_rules_bob = json.loads(
         (
@@ -194,14 +194,14 @@ async def test_full_rest_and_mcp_tenancy_isolation_between_alice_and_bob(make_cl
     assert [i["id"] for i in res_bob["top_items"]] == ["mail-bob"]
     assert "Alice" not in json.dumps(res_bob)
 
-    # Fix #1: Member CANNOT trigger mail.triage for another user or all users via /v1/jobs/*/run
+    # Fix #1: Member CANNOT trigger mail.autopilot for another user or all users via /v1/jobs/*/run
     await db.execute(
         "INSERT INTO jobs (id, user_id, module, name, status, priority, payload_json, created_at) "
-        "VALUES ('job-admin-secret', 'usr_admin', 'mail', 'triage', 'succeeded', 'low', '{}', ?)",
+        "VALUES ('job-admin-secret', 'usr_admin', 'mail', 'autopilot', 'succeeded', 'low', '{}', ?)",
         (now,),
     )
     trig = await client.post(
-        "/v1/jobs/mail.triage/run",
+        "/v1/jobs/mail.autopilot/run",
         headers=bob_hdrs,
         json={"payload": {"user_id": "usr_admin"}},
     )

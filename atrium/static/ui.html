@@ -28,7 +28,7 @@
       <div class="nav-list" role="tablist">
         <button class="nav-item active" type="button" role="tab" data-tab="inbox" aria-selected="true">
           <span class="nav-icon" aria-hidden="true">&#9993;</span>
-          <span>Inbox</span>
+          <span>Mail Ops</span>
         </button>
         <button class="nav-item" type="button" role="tab" data-tab="jobs" aria-selected="false">
           <span class="nav-icon" aria-hidden="true">&#9881;</span>
@@ -58,7 +58,7 @@
           <img class="brand-logo" src="/static/icon.svg" alt="Atrium" />
           <span class="brand-title">Atrium</span>
         </div>
-        <h1 id="viewHeading" class="view-heading">Inbox</h1>
+        <h1 id="viewHeading" class="view-heading">Mail Ops</h1>
       </div>
 
       <div class="top-actions">
@@ -73,45 +73,87 @@
 
     <!-- Views -->
     <main class="main-area">
-      <!-- Tab 1: Inbox -->
-      <section id="view-inbox" class="view-panel" role="tabpanel" aria-label="Inbox">
-        <div class="account-strip" id="accountStrip"></div>
-        <div id="accountErrorPanel" class="account-error-box" hidden></div>
-
-        <div class="toolbar-row">
-          <input id="mailSearch" class="input search-input" type="search" placeholder="Search sender, subject, summary…" />
-          <select id="mailAccountFilter" class="select" aria-label="Filter by account">
-            <option value="">All accounts</option>
-          </select>
-          <label class="toggle-label">
-            <input id="mailShowDismissed" type="checkbox" />
-            <span>Dismissed</span>
-          </label>
-          <button id="sendersRulesBtn" class="btn btn-sm" type="button" aria-expanded="false">Senders &amp; Rules</button>
-          <button id="syncNowBtn" class="btn btn-peach" type="button">Sync Now</button>
+      <!-- Tab 1: Mail Ops Console (Thin Ops-Only Control Plane) -->
+      <section id="view-inbox" class="view-panel" role="tabpanel" aria-label="Mail Ops">
+        <!-- Autopilot Status & Controls -->
+        <div class="section-card">
+          <div class="section-heading">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <h2 style="margin:0;">Autopilot</h2>
+              <span id="autopilotStateBadge" class="badge">Idle</span>
+              <span id="autopilotModeBadge" class="badge badge-blue">shadow</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <button id="opsBackfillBtn" class="btn btn-sm" type="button">File Pending / Retry Errors</button>
+              <button id="syncNowBtn" class="btn btn-peach btn-sm" type="button">Run Autopilot Now</button>
+            </div>
+          </div>
+          <div id="autopilotMetricsRow" class="ops-metrics-grid"></div>
+          <div id="accountErrorPanel" class="account-error-box" hidden></div>
         </div>
 
-        <div id="sendersRulesPanel" class="section-card senders-rules-panel" hidden>
-          <div class="sr-columns">
-            <div class="sr-col">
-              <div class="section-heading">
-                <h2>Noisy Senders</h2>
-                <button id="srRefreshBtn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
-              </div>
-              <div id="noisySendersList" class="sr-list"></div>
+        <!-- Connected Accounts -->
+        <div class="section-card" style="margin-top:12px;">
+          <div class="section-heading">
+            <h2 style="margin:0;">Connected Accounts</h2>
+            <button id="mailSettingsBtn" class="btn btn-sm" type="button">+ Connect / Manage</button>
+          </div>
+          <div id="accountStrip" class="sr-list"></div>
+        </div>
+
+        <!-- Rules & Style Guide -->
+        <div class="sr-columns" style="margin-top:12px;">
+          <div class="section-card sr-col">
+            <div class="section-heading">
+              <h2 style="margin:0;">Sorting Rules</h2>
+              <select id="opsRuleSourceFilter" class="select select-sm" aria-label="Filter rules by source">
+                <option value="all">All sources</option>
+                <option value="manual">manual</option>
+                <option value="mailbox_move">mailbox_move</option>
+              </select>
             </div>
-            <div class="sr-col">
-              <div class="section-heading">
-                <h2>Active Rules</h2>
-              </div>
-              <div id="mailRulesList" class="sr-list"></div>
+            <div class="rule-create-form">
+              <select id="newRuleMatchType" class="select select-sm" aria-label="Rule match type">
+                <option value="sender_email">Sender email</option>
+                <option value="sender_domain">Domain</option>
+                <option value="subject_contains">Subject contains</option>
+              </select>
+              <input id="newRulePattern" class="input" type="text" placeholder="e.g. billing@example.com" />
+              <select id="newRuleCategory" class="select select-sm" aria-label="Rule target category">
+                <option value="needs_attention">Needs Attention</option>
+                <option value="security_otp">Security / OTP</option>
+                <option value="finance">Finance</option>
+                <option value="deliveries">Deliveries</option>
+                <option value="jobs">Jobs</option>
+                <option value="reading">Reading</option>
+                <option value="noise">Noise</option>
+              </select>
+              <button id="newRuleAddBtn" class="btn btn-primary btn-sm" type="button">+ Add Rule</button>
+            </div>
+            <div id="mailRulesList" class="sr-list"></div>
+          </div>
+
+          <div class="section-card sr-col">
+            <div class="section-heading">
+              <h2 style="margin:0;">Personal Reply Style Guide</h2>
+              <span id="opsStyleSourceBadge" class="badge">none</span>
+            </div>
+            <p class="muted" style="margin:0;font-size:12px;">Used for conservative auto-drafts and the <code>Atrium/Draft</code> drop-box. Never sends email.</p>
+            <textarea id="opsMailStyleInput" class="textarea draft-textarea" rows="7" placeholder="Keep replies direct and under 3 sentences. Sign off with Cheers, Tarun."></textarea>
+            <div style="display:flex;justify-content:flex-end;">
+              <button id="opsMailStyleSaveBtn" class="btn btn-primary btn-sm" type="button">Save Style Guide</button>
             </div>
           </div>
         </div>
 
-        <div id="categoryChips" class="chip-strip" role="group" aria-label="Category filter"></div>
-        <div id="bulkBar" class="bulk-bar" hidden></div>
-        <div id="mailList" class="card-list"></div>
+        <!-- Recent Autopilot Log -->
+        <div class="section-card" style="margin-top:12px;">
+          <div class="section-heading">
+            <h2 style="margin:0;">Recent Autopilot Log</h2>
+            <button id="opsRefreshBtn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+          </div>
+          <div id="autopilotLogList" class="sr-list"></div>
+        </div>
       </section>
 
       <!-- Tab 2: Jobs -->
@@ -292,35 +334,65 @@
     </div>
   </div>
 
-  <!-- Draft Reply Modal (never sends email) -->
-  <div id="draftModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="draftModalTitle" hidden>
+  <!-- Mail Accounts, Filing & Style Modal -->
+  <div id="mailSettingsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="mailSettingsTitle" hidden>
     <div class="modal-card modal-wide">
       <div class="modal-head">
-        <h2 id="draftModalTitle">Draft Reply</h2>
-        <button id="draftModalClose" class="btn btn-ghost btn-sm" type="button" aria-label="Close">&times;</button>
+        <h2 id="mailSettingsTitle">Mail Accounts &amp; Style</h2>
+        <button id="mailSettingsClose" class="btn btn-ghost btn-sm" type="button" aria-label="Close">&times;</button>
       </div>
       <div class="modal-body">
-        <div id="draftContext" class="kv-tile"></div>
-        <div class="draft-gen-row">
-          <input id="draftInstructions" class="input" type="text" placeholder="Optional instructions (e.g. 'Confirm Thursday at 2pm')" />
-          <button id="draftGenerateBtn" class="btn btn-peach" type="button">Generate</button>
+        <div class="section-heading">
+          <h2>Connected Accounts</h2>
+          <button id="backfillFilingBtn" class="btn btn-sm" type="button">File Pending / Retry Errors</button>
         </div>
-        <div id="draftStatusRow" class="mail-meta-top" hidden></div>
-        <label class="draft-field-label">To
-          <input id="draftToInput" class="input" type="text" />
-        </label>
-        <label class="draft-field-label">Subject
-          <input id="draftSubjectInput" class="input" type="text" />
-        </label>
-        <label class="draft-field-label">Reply Body
-          <textarea id="draftBodyInput" class="textarea draft-textarea" rows="8" placeholder="Generate a draft or write your reply here…"></textarea>
-        </label>
-        <p class="muted" style="margin:0;font-size:12px;">Creates an editable draft in Gmail or Outlook Drafts. Atrium never sends email.</p>
+        <div id="mailAccountsManageList" class="sr-list"></div>
+
+        <div id="outlookDeviceFlowBox" class="account-secret-box" hidden></div>
+
+        <details class="json-details">
+          <summary>+ Connect Gmail / IMAP Account</summary>
+          <div class="modal-body" style="padding-top:8px;">
+            <div class="draft-gen-row">
+              <input id="addGmailLabel" class="input" type="text" placeholder="Label (e.g. gmail)" />
+              <input id="addGmailEmail" class="input" type="email" placeholder="you@gmail.com" />
+            </div>
+            <div class="draft-gen-row">
+              <input id="addGmailPassword" class="input mono" type="password" autocomplete="new-password" placeholder="App Password (stored in SecretStore)" />
+              <input id="addGmailHost" class="input" type="text" value="imap.gmail.com" placeholder="IMAP host" />
+            </div>
+            <div class="draft-gen-row">
+              <input id="addGmailDraftsFolder" class="input" type="text" placeholder="Drafts folder (optional, auto-detected)" />
+              <button id="addGmailSubmitBtn" class="btn btn-peach btn-sm" type="button">Connect Gmail / IMAP</button>
+            </div>
+          </div>
+        </details>
+
+        <details class="json-details">
+          <summary>+ Connect Outlook / Microsoft 365 Account</summary>
+          <div class="modal-body" style="padding-top:8px;">
+            <div class="draft-gen-row">
+              <input id="addOutlookLabel" class="input" type="text" placeholder="Label (e.g. outlook)" />
+              <input id="addOutlookEmail" class="input" type="email" placeholder="you@outlook.com" />
+            </div>
+            <div class="draft-gen-row">
+              <input id="addOutlookTenant" class="input" type="text" value="consumers" placeholder="consumers | organizations | tenant-id" />
+              <button id="addOutlookSubmitBtn" class="btn btn-peach btn-sm" type="button">Start Device Sign-In</button>
+            </div>
+          </div>
+        </details>
+
+        <div class="section-heading" style="margin-top:6px;">
+          <h2>Personal Reply Style Guide</h2>
+          <span id="mailStyleSourceBadge" class="badge">none</span>
+        </div>
+        <textarea id="mailStyleInput" class="textarea draft-textarea" rows="5" placeholder="Describe your preferred tone, brevity, and sign-off (e.g. 'Keep replies under 3 sentences. Sign off with Cheers, Tarun.')."></textarea>
+        <div style="display:flex;justify-content:flex-end;">
+          <button id="mailStyleSaveBtn" class="btn btn-primary btn-sm" type="button">Save Style Guide</button>
+        </div>
       </div>
       <div class="modal-actions">
-        <button id="draftCancelBtn" class="btn" type="button">Close</button>
-        <button id="draftSaveLocalBtn" class="btn" type="button" disabled>Save Edit</button>
-        <button id="draftPushBtn" class="btn btn-primary" type="button" disabled>Save to Mail Drafts</button>
+        <button id="mailSettingsDoneBtn" class="btn btn-primary" type="button">Done</button>
       </div>
     </div>
   </div>

@@ -60,6 +60,24 @@ def build_mcp_server(
             user_id=principal.user_id,
         )
         payload = outcome["result"]
+        if (
+            outcome["status"] == "ok"
+            and isinstance(payload, dict)
+            and payload.get("kind") == "image"
+            and isinstance(payload.get("data_base64"), str)
+        ):
+            meta = {k: v for k, v in payload.items() if k != "data_base64"}
+            return types.CallToolResult(
+                content=[
+                    types.TextContent(type="text", text=json.dumps(meta, ensure_ascii=False, default=str)),
+                    types.ImageContent(
+                        type="image",
+                        data=payload["data_base64"],
+                        mime_type=str(payload.get("mime_type") or "image/jpeg"),
+                    ),
+                ],
+                is_error=False,
+            )
         if isinstance(payload, str):
             text = payload
         else:

@@ -99,14 +99,16 @@ def test_pwa_static_hygiene_zero_cdn_catppuccin_and_no_innerhtml() -> None:
     assert '[data-theme="latte"]' in css
     assert "prefers-color-scheme: light" in css
 
-    # Phase 4 attention-first UI elements & safe external unsubscribe link attributes
+    # Phase 6 Ops-Only Mail Console UI elements
     js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
     html = (STATIC_DIR / "ui.html").read_text(encoding="utf-8")
-    for bucket_label in ("Needs Attention", "Security / OTP", "Paper Trail", "Reading", "Noise"):
-        assert bucket_label in js, f"Missing attention bucket label {bucket_label!r} in app.js"
-    assert "Always for sender" in js
-    assert "Silence Forever" in js
-    assert "Draft Reply" in js
+    for bucket_label in ("Needs Attention", "Security / OTP", "Finance", "Deliveries", "Jobs", "Reading", "Noise"):
+        assert bucket_label in js, f"Missing bucket label {bucket_label!r} in app.js"
+    assert "Mail Ops" in html
+    assert "Run Autopilot Now" in html
+    assert "Connected Accounts" in html
+    assert "Sorting Rules" in html
+    assert "Personal Reply Style Guide" in html
+    assert "Recent Autopilot Log" in html
+    assert "mailbox_move" in html
     assert "noopener noreferrer" in js
-    assert "Senders &amp; Rules" in html
-    assert "Save to Mail Drafts" in html

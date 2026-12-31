@@ -684,6 +684,83 @@ button:disabled {
   opacity: 0.62;
 }
 
+.mail-card.selected {
+  border-color: var(--ctp-peach);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ctp-peach) 45%, transparent);
+}
+
+.mail-card.kb-active {
+  outline: 2px solid color-mix(in srgb, var(--ctp-blue) 65%, transparent);
+  outline-offset: 1px;
+}
+
+.mail-select-chk {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--ctp-peach);
+  cursor: pointer;
+}
+
+.mail-reader-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--ctp-mantle);
+  border: 1px solid var(--ctp-surface0);
+}
+
+.mail-reader-headers {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--ctp-subtext0);
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--ctp-surface0);
+}
+
+.mail-reader-body {
+  margin: 0;
+  color: var(--ctp-text);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.mail-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rule-create-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.rule-create-form .input {
+  flex: 1 1 140px;
+}
+
+.select-sm {
+  min-height: 34px;
+  font-size: 12px;
+  padding: 0 8px;
+}
+
+.load-more-row {
+  display: flex;
+  justify-content: center;
+  padding: 8px 0 4px;
+}
+
 .mail-meta-top {
   display: flex;
   flex-wrap: wrap;
@@ -916,6 +993,38 @@ button:disabled {
 
 .link-btn {
   text-decoration: none;
+}
+
+/* Phase 6 Mail Ops Console */
+.ops-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.ops-metric-tile {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--ctp-mantle);
+  border: 1px solid var(--ctp-surface0);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ops-metric-val {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--ctp-text);
+  line-height: 1.1;
+}
+
+.ops-metric-label {
+  font-size: 11px;
+  color: var(--ctp-subtext0);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
 /* Draft Reply Modal */

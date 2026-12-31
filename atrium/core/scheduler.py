@@ -137,7 +137,19 @@ class Scheduler:
         return self.registry.get_job(full_name)
 
     def is_job_running(self, full_name: str) -> bool:
-        return full_name in self._running_jobs
+        prefix = f"{full_name}:"
+        return any(k == full_name or k.startswith(prefix) for k in self._running_jobs)
+
+    def _flight_key(self, full_name: str, payload: dict[str, Any]) -> str:
+        target_user = payload.get("user_id")
+        if isinstance(target_user, str) and target_user.strip():
+            return f"{full_name}:{target_user.strip()}"
+        return full_name
+
+    def _has_flight_conflict(self, full_name: str, flight_key: str) -> bool:
+        if flight_key == full_name:
+            return self.is_job_running(full_name)
+        return full_name in self._running_jobs or flight_key in self._running_jobs
 
     def list_registered_jobs(self) -> list[dict[str, Any]]:
         return [
@@ -149,7 +161,7 @@ class Scheduler:
                 "interval_seconds": jd.interval_seconds,
                 "run_on_startup": jd.run_on_startup,
                 "default_payload": jd.default_payload,
-                "running": jd.full_name in self._running_jobs,
+                "running": self.is_job_running(jd.full_name),
             }
             for jd in self.registry.all_jobs()
         ]
@@ -183,15 +195,16 @@ class Scheduler:
         user_id: str | None = None,
     ) -> str:
         """Persist a queued job row and schedule execution with single-flight overlap guard."""
-        if job_def.full_name in self._running_jobs:
+        job_payload = payload if payload is not None else dict(job_def.default_payload)
+        flight_key = self._flight_key(job_def.full_name, job_payload)
+        if self._has_flight_conflict(job_def.full_name, flight_key):
             raise JobAlreadyRunningError(f"Job '{job_def.full_name}' is already running.")
 
         principal = get_current_principal()
         owner_id = user_id or (principal.user_id if principal is not None else ADMIN_USER_ID)
-        self._running_jobs.add(job_def.full_name)
+        self._running_jobs.add(flight_key)
         job_id = new_id()
         now = utc_now_iso()
-        job_payload = payload if payload is not None else dict(job_def.default_payload)
         priority_label = "high" if priority == Priority.HIGH else "low"
 
         try:
@@ -203,11 +216,11 @@ class Scheduler:
                 (job_id, owner_id, job_def.module, job_def.name, priority_label, json.dumps(job_payload), now),
             )
         except BaseException:
-            self._running_jobs.discard(job_def.full_name)
+            self._running_jobs.discard(flight_key)
             raise
 
         task = asyncio.create_task(
-            self._execute_job(job_id, job_def, job_payload, owner_id=owner_id),
+            self._execute_job(job_id, job_def, job_payload, owner_id=owner_id, flight_key=flight_key),
             name=f"atrium-job:{job_def.full_name}:{job_id[:8]}",
         )
         self._job_tasks.add(task)
@@ -221,7 +234,9 @@ class Scheduler:
         payload: dict[str, Any],
         *,
         owner_id: str = ADMIN_USER_ID,
+        flight_key: str | None = None,
     ) -> None:
+        active_key = flight_key or job_def.full_name
         try:
             started_at = utc_now_iso()
             await self.db.execute(
@@ -281,7 +296,7 @@ class Scheduler:
                 detail={"job": job_def.full_name, "error": str(exc)},
             )
         finally:
-            self._running_jobs.discard(job_def.full_name)
+            self._running_jobs.discard(active_key)
 
     async def get_job_run(self, job_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:
         if user_id is not None:

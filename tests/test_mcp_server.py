@@ -98,13 +98,29 @@ async def test_mcp_tools_resources_firewall_and_audit(make_client) -> None:
     assert {
         "system.get_server_status",
         "system.get_current_time",
-        "mail.get_digest",
-        "mail.search_items",
-        "mail.get_item",
         "mail.list_accounts",
-        "mail.trigger_sync",
+        "mail.list_folders",
+        "mail.find_messages",
+        "mail.fetch_message",
+        "mail.fetch_attachment",
+        "mail.apply_labels",
+        "mail.file_message",
+        "mail.compose_draft",
+        "mail.list_rules",
+        "mail.set_rule",
+        "mail.run_autopilot",
         "dummy.dangerous_write",
     } <= tool_names
+    for retired in (
+        "mail.search_items",
+        "mail.get_item",
+        "mail.draft_reply",
+        "mail.push_draft",
+        "mail.list_noisy_senders",
+        "mail.add_rule",
+        "mail.trigger_sync",
+    ):
+        assert retired not in tool_names
 
     # list_resources exposes canonical URIs
     res_list = await _mcp_rpc(client, "resources/list", req_id=3)

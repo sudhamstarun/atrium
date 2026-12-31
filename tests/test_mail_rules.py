@@ -323,25 +323,16 @@ async def test_apply_to_sender_and_mcp_approval_firewall(make_client) -> None:
     assert r_list.status_code == 200
     assert len(json.loads(r_list.json()["result"]["content"][0]["text"])["rules"]) == 1
 
-    r_senders = await client.post(
-        "/mcp",
-        headers=mcp_headers,
-        json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mail.list_noisy_senders", "arguments": {"category": "reading"}}},
-    )
-    assert r_senders.status_code == 200
-    assert json.loads(r_senders.json()["result"]["content"][0]["text"])["senders"][0]["sender_email"] == "news@blog.example"
-
+    # REST draft reply still works for Ops/API compatibility
     r_draft = await client.post(
-        "/mcp",
-        headers=mcp_headers,
-        json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mail.draft_reply", "arguments": {"item_id": item_id, "instructions": "Say thanks"}}},
+        f"/v1/mail/items/{item_id}/draft",
+        headers=AUTH_HEADERS,
+        json={"instructions": "Say thanks"},
     )
-    assert r_draft.status_code == 200
-    draft_payload = json.loads(r_draft.json()["result"]["content"][0]["text"])
-    assert draft_payload["status"] == "local_only"
-    draft_id = draft_payload["draft"]["id"]
+    assert r_draft.status_code == 201
+    assert r_draft.json()["draft"]["status"] == "local"
 
-    # Write MCP tools (mail.add_rule & mail.push_draft) are intercepted by the Approval Firewall
+    # Phase 6: mail.set_rule is a safe_write tool (executes directly & writes audit_log)
     r_add = await client.post(
         "/mcp",
         headers=mcp_headers,
@@ -350,27 +341,14 @@ async def test_apply_to_sender_and_mcp_approval_firewall(make_client) -> None:
             "id": 4,
             "method": "tools/call",
             "params": {
-                "name": "mail.add_rule",
+                "name": "mail.set_rule",
                 "arguments": {"match_type": "sender_domain", "pattern": "blocked.example", "category": "noise"},
             },
         },
     )
     add_res = json.loads(r_add.json()["result"]["content"][0]["text"])
-    assert add_res["status"] == "pending_approval"
-
-    r_push = await client.post(
-        "/mcp",
-        headers=mcp_headers,
-        json={"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "mail.push_draft", "arguments": {"draft_id": draft_id}}},
-    )
-    push_res = json.loads(r_push.json()["result"]["content"][0]["text"])
-    assert push_res["status"] == "pending_approval"
-
-    # Rule was NOT actually inserted
+    assert add_res["rule"]["pattern"] == "blocked.example"
     rules_after = (await client.get("/v1/mail/rules", headers=AUTH_HEADERS)).json()["rules"]
-    assert all(r["pattern"] != "blocked.example" for r in rules_after)
-
-    approvals = (await client.get("/v1/approvals?status=pending", headers=AUTH_HEADERS)).json()["approvals"]
-    actions = {a["action"] for a in approvals}
-    assert "mail.add_rule" in actions
-    assert "mail.push_draft" in actions
+    assert any(r["pattern"] == "blocked.example" for r in rules_after)
+    audit = (await client.get("/v1/audit?module=mail", headers=AUTH_HEADERS)).json()["entries"]
+    assert any(e["target_id"] == "mail.set_rule" for e in audit)

@@ -23,7 +23,11 @@ from atrium.core.db import Database
 from atrium.core.secrets import build_secret_store, format_op_ref
 from atrium.core.security import generate_token, load_api_token, store_api_token
 from atrium.mcp.stdio_bridge import run_stdio_bridge
-from atrium.modules.mail.module import add_mail_account, remove_mail_account
+from atrium.modules.mail.module import (
+    add_mail_account,
+    mail_secret_item_title,
+    remove_mail_account,
+)
 from atrium.modules.mail.providers.ms_graph import (
     run_device_code_flow,
     run_upgrade_device_code_flow,
@@ -85,41 +89,73 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     return asyncio.run(run_stdio_bridge(url=args.url, settings=settings))
 
 
+async def _resolve_cli_user(
+    db: Database,
+    settings: Settings,
+    user_selector: str | None,
+) -> tuple[str, str]:
+    """Resolve optional `--user <email|slug>` to `(user_id, slug)`, defaulting to admin."""
+    await sync_admin_user_from_settings(db, settings)
+    if not user_selector:
+        row = await db.fetchone("SELECT id, slug FROM users WHERE id = ?", (ADMIN_USER_ID,))
+        return (row["id"], row["slug"]) if row else (ADMIN_USER_ID, "tarun")
+    cleaned = user_selector.strip().lower()
+    row = await db.fetchone(
+        "SELECT id, slug FROM users WHERE lower(email) = ? OR lower(slug) = ?",
+        (cleaned, cleaned),
+    )
+    if row is None:
+        raise LookupError(f"User {user_selector!r} not found.")
+    return str(row["id"]), str(row["slug"])
+
+
 async def _mail_add_gmail(args: argparse.Namespace) -> int:
     settings = Settings()
     store = build_secret_store(settings)
-    secret_ref = args.secret_ref or format_op_ref(
-        settings.op_vault,
-        f"Mail - {args.label}",
-        "password",
-    )
-    existing = await store.get(secret_ref)
-    if not existing and not args.secret_ref:
-        app_pw = getpass.getpass(f"Gmail App Password for {args.email} (stored in 1Password): ").strip()
-        if not app_pw:
-            print("Aborted: empty App Password.", file=sys.stderr)
-            return 1
-        secret_ref = await store.put(
-            f"Mail - {args.label}",
-            "password",
-            app_pw,
-            category="Password",
-        )
-
     db = Database(settings.db_path)
     await db.connect()
     try:
+        try:
+            user_id, user_slug = await _resolve_cli_user(db, settings, getattr(args, "user", None))
+        except LookupError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+        item_title = mail_secret_item_title(args.label, user_id=user_id, user_slug=user_slug)
+        secret_ref = args.secret_ref or format_op_ref(
+            settings.op_vault,
+            item_title,
+            "password",
+        )
+        existing = await store.get(secret_ref)
+        if not existing and not args.secret_ref:
+            app_pw = getpass.getpass(f"Gmail App Password for {args.email} (stored in 1Password): ").strip()
+            if not app_pw:
+                print("Aborted: empty App Password.", file=sys.stderr)
+                return 1
+            secret_ref = await store.put(
+                item_title,
+                "password",
+                app_pw,
+                category="Password",
+            )
+
+        cfg = {"host": args.host, "port": args.port, "folder": args.folder}
+        if getattr(args, "drafts_folder", None):
+            cfg["drafts_folder"] = args.drafts_folder
         account = await add_mail_account(
             db,
+            user_id=user_id,
             label=args.label,
             provider="imap",
             email_address=args.email,
             secret_ref=secret_ref,
-            config={"host": args.host, "port": args.port, "folder": args.folder},
+            config=cfg,
+            filing_mode=getattr(args, "filing_mode", None),
         )
     finally:
         await db.close()
-    print(f"Added Gmail account '{account['label']}' ({account['email_address']}) -> {account['secret_ref']}")
+    print(f"Added Gmail account '{account['label']}' for {user_slug} ({account['email_address']}) -> {account['secret_ref']}")
     return 0
 
 
@@ -137,26 +173,36 @@ async def _mail_add_outlook(args: argparse.Namespace) -> int:
     if args.client_id:
         await store.put("Microsoft Entra", "client_id", args.client_id, category="API Credential")
 
-    secret_ref, _result = await run_device_code_flow(
-        client_id=client_id,
-        tenant=args.tenant,
-        label=args.label,
-        secret_store=store,
-    )
     db = Database(settings.db_path)
     await db.connect()
     try:
+        try:
+            user_id, user_slug = await _resolve_cli_user(db, settings, getattr(args, "user", None))
+        except LookupError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+        item_title = mail_secret_item_title(args.label, user_id=user_id, user_slug=user_slug)
+        secret_ref, _result = await run_device_code_flow(
+            client_id=client_id,
+            tenant=args.tenant,
+            label=args.label,
+            secret_store=store,
+            item_title=item_title,
+        )
         account = await add_mail_account(
             db,
+            user_id=user_id,
             label=args.label,
             provider="ms_graph",
             email_address=args.email,
             secret_ref=secret_ref,
             config={"tenant": args.tenant, "client_id_ref": settings.op_ms_client_id_ref},
+            filing_mode=getattr(args, "filing_mode", None),
         )
     finally:
         await db.close()
-    print(f"Added Outlook account '{account['label']}' ({account['email_address']}) -> {account['secret_ref']}")
+    print(f"Added Outlook account '{account['label']}' for {user_slug} ({account['email_address']}) -> {account['secret_ref']}")
     return 0
 
 
@@ -166,12 +212,18 @@ async def _mail_upgrade_outlook(args: argparse.Namespace) -> int:
     db = Database(settings.db_path)
     await db.connect()
     try:
+        try:
+            user_id, user_slug = await _resolve_cli_user(db, settings, getattr(args, "user", None))
+        except LookupError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
         account = await db.fetchone(
-            "SELECT * FROM mail_accounts WHERE label = ?",
-            (args.label,),
+            "SELECT * FROM mail_accounts WHERE label = ? AND user_id = ?",
+            (args.label, user_id),
         )
         if account is None:
-            print(f"Mail account {args.label!r} not found.", file=sys.stderr)
+            print(f"Mail account {args.label!r} not found for user {user_slug!r}.", file=sys.stderr)
             return 1
         if account["provider"] != "ms_graph":
             print(f"Mail account {args.label!r} is not an Outlook/Graph account.", file=sys.stderr)
@@ -188,35 +240,60 @@ async def _mail_upgrade_outlook(args: argparse.Namespace) -> int:
             print(f"Missing Microsoft Entra client_id at {client_id_ref!r}.", file=sys.stderr)
             return 1
 
+        item_title = mail_secret_item_title(args.label, user_id=user_id, user_slug=user_slug)
         secret_ref, _result = await run_upgrade_device_code_flow(
             client_id=client_id,
             tenant=tenant,
             label=args.label,
             secret_store=store,
+            item_title=item_title,
         )
         cfg["graph_scope_mode"] = "read_write"
         await db.execute(
-            "UPDATE mail_accounts SET secret_ref = ?, config_json = ? WHERE id = ?",
-            (secret_ref, json.dumps(cfg), account["id"]),
+            "UPDATE mail_accounts SET secret_ref = ?, config_json = ? WHERE id = ? AND user_id = ?",
+            (secret_ref, json.dumps(cfg), account["id"], user_id),
         )
     finally:
         await db.close()
     print(
-        f"Upgraded Outlook account '{args.label}' to opt-in Mail.ReadWrite "
+        f"Upgraded Outlook account '{args.label}' ({user_slug}) to opt-in Mail.ReadWrite "
         "(filing & drafts enabled; send permission is never requested)."
     )
     return 0
 
 
-async def _mail_list() -> int:
+async def _mail_list(user_selector: str | None = None) -> int:
     settings = Settings()
     db = Database(settings.db_path)
     await db.connect()
     try:
-        rows = await db.fetchall(
-            "SELECT id, label, provider, email_address, secret_ref, enabled, last_synced_at, last_error "
-            "FROM mail_accounts ORDER BY created_at ASC"
-        )
+        if user_selector:
+            try:
+                user_id, _slug = await _resolve_cli_user(db, settings, user_selector)
+            except LookupError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            rows = await db.fetchall(
+                """
+                SELECT a.id, a.label, a.provider, a.email_address, a.secret_ref, a.enabled,
+                       a.filing_mode, a.last_synced_at, a.last_error, u.slug AS user_slug
+                FROM mail_accounts a
+                LEFT JOIN users u ON u.id = a.user_id
+                WHERE a.user_id = ?
+                ORDER BY a.created_at ASC
+                """,
+                (user_id,),
+            )
+        else:
+            rows = await db.fetchall(
+                """
+                SELECT a.id, a.label, a.provider, a.email_address, a.secret_ref, a.enabled,
+                       a.filing_mode, a.last_synced_at, a.last_error, u.slug AS user_slug
+                FROM mail_accounts a
+                LEFT JOIN users u ON u.id = a.user_id
+                ORDER BY a.created_at ASC
+                """
+            )
     finally:
         await db.close()
     if not rows:
@@ -224,26 +301,33 @@ async def _mail_list() -> int:
         return 0
     for row in rows:
         state = "enabled" if row["enabled"] else "disabled"
+        mode = row.get("filing_mode") or f"inherit({settings.mail_filing_mode})"
+        owner = row.get("user_slug") or "admin"
         err = f" | ERROR: {row['last_error']}" if row["last_error"] else ""
         print(
-            f"- {row['label']} [{row['provider']}, {state}] {row['email_address']} "
+            f"- [{owner}] {row['label']} [{row['provider']}, {state}, filing={mode}] {row['email_address']} "
             f"({row['secret_ref']}) synced={row['last_synced_at'] or 'never'}{err}"
         )
     return 0
 
 
-async def _mail_remove(label: str) -> int:
+async def _mail_remove(label: str, user_selector: str | None = None) -> int:
     settings = Settings()
     db = Database(settings.db_path)
     await db.connect()
     try:
-        removed = await remove_mail_account(db, label)
+        try:
+            user_id, user_slug = await _resolve_cli_user(db, settings, user_selector)
+        except LookupError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        removed = await remove_mail_account(db, label, user_id=user_id)
     finally:
         await db.close()
     if not removed:
-        print(f"Mail account {label!r} not found.", file=sys.stderr)
+        print(f"Mail account {label!r} not found for user {user_slug!r}.", file=sys.stderr)
         return 1
-    print(f"Removed mail account '{label}' (1Password item was left untouched).")
+    print(f"Removed mail account '{label}' for {user_slug} (1Password item was left untouched).")
     return 0
 
 
@@ -375,31 +459,38 @@ def main(argv: list[str] | None = None) -> int:
     mcp_p.add_argument("--url", help="Override target Streamable HTTP MCP URL.")
     mcp_p.set_defaults(func=_cmd_mcp)
 
-    mail_p = sub.add_parser("mail", help="Manage strictly read-only mail accounts.")
+    mail_p = sub.add_parser("mail", help="Manage mail accounts (safe filing & drafts; never sends/deletes).")
     mail_sub = mail_p.add_subparsers(dest="mail_command", required=True)
 
-    gmail_p = mail_sub.add_parser("add-gmail", help="Add a read-only Gmail IMAP account.")
+    gmail_p = mail_sub.add_parser("add-gmail", help="Add a Gmail/IMAP mail account.")
     gmail_p.add_argument("--label", required=True)
     gmail_p.add_argument("--email", required=True)
+    gmail_p.add_argument("--user", help="Owner user email or slug (defaults to admin).")
     gmail_p.add_argument("--secret-ref", help="Existing op:// reference (defaults to Mail - <label>/password).")
     gmail_p.add_argument("--host", default="imap.gmail.com")
     gmail_p.add_argument("--port", type=int, default=993)
     gmail_p.add_argument("--folder", default="INBOX")
+    gmail_p.add_argument("--drafts-folder", help="Optional custom IMAP Drafts mailbox.")
+    gmail_p.add_argument("--filing-mode", choices=["shadow", "label_only", "auto_file"])
     gmail_p.set_defaults(func=lambda a: asyncio.run(_mail_add_gmail(a)))
 
-    outlook_p = mail_sub.add_parser("add-outlook", help="Add a read-only Outlook/M365 account (Device Code Flow).")
+    outlook_p = mail_sub.add_parser("add-outlook", help="Add an Outlook/M365 account (Device Code Flow).")
     outlook_p.add_argument("--label", required=True)
     outlook_p.add_argument("--email", required=True)
+    outlook_p.add_argument("--user", help="Owner user email or slug (defaults to admin).")
     outlook_p.add_argument("--tenant", default="consumers", help="consumers | organizations | <tenant-id>")
     outlook_p.add_argument("--client-id", help="Override Entra Public Client ID.")
+    outlook_p.add_argument("--filing-mode", choices=["shadow", "label_only", "auto_file"])
     outlook_p.set_defaults(func=lambda a: asyncio.run(_mail_add_outlook(a)))
 
     mail_list_p = mail_sub.add_parser("list", help="List configured mail accounts.")
-    mail_list_p.set_defaults(func=lambda _a: asyncio.run(_mail_list()))
+    mail_list_p.add_argument("--user", help="Filter by user email or slug.")
+    mail_list_p.set_defaults(func=lambda a: asyncio.run(_mail_list(a.user)))
 
     mail_rm_p = mail_sub.add_parser("remove", help="Remove a mail account from Atrium SQLite.")
     mail_rm_p.add_argument("label")
-    mail_rm_p.set_defaults(func=lambda a: asyncio.run(_mail_remove(a.label)))
+    mail_rm_p.add_argument("--user", help="Owner user email or slug (defaults to admin).")
+    mail_rm_p.set_defaults(func=lambda a: asyncio.run(_mail_remove(a.label, a.user)))
 
     mail_sync_p = mail_sub.add_parser("sync", help="Trigger mail.triage on the running Atrium server.")
     mail_sync_p.set_defaults(func=lambda _a: asyncio.run(_mail_sync()))
@@ -409,6 +500,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Opt into Mail.ReadWrite for an Outlook/M365 account (read/file/draft only; never sends).",
     )
     upgrade_p.add_argument("--label", required=True)
+    upgrade_p.add_argument("--user", help="Owner user email or slug (defaults to admin).")
     upgrade_p.set_defaults(func=lambda a: asyncio.run(_mail_upgrade_outlook(a)))
 
     user_p = sub.add_parser("user", help="Manage multi-user accounts, passkey invites, and scoped tokens.")

@@ -285,7 +285,7 @@ async def test_ms_graph_delta_link_cache_writeback_and_admin_consent_error() -> 
     assert fake_app.acquire_token_silent.call_args.kwargs["scopes"] == ["Mail.Read"]
     # Verify token cache write-back when has_state_changed is True
     assert await store.get("op://Atrium/Mail - outlook/msal_cache") == "updated-cache"
-    assert seen_headers[0]["prefer"] == 'outlook.body-content-type="text"'
+    assert seen_headers[0]["prefer"] == 'IdType="ImmutableId", outlook.body-content-type="text"'
     assert len(res.messages) == 1
     assert res.messages[0].external_id == "m1"
     assert "deltaLink" not in res.cursor
@@ -427,12 +427,12 @@ async def test_mail_triage_error_isolation_rest_and_mcp_parity(make_client) -> N
         json={
             "jsonrpc": "2.0",
             "id": 1,
-            "method": "tools/call",
-            "params": {"name": "mail.get_digest", "arguments": {"limit": 20}},
+            "method": "resources/read",
+            "params": {"uri": "atrium://mail/digest"},
         },
     )
     assert mcp_resp.status_code == 200
-    mcp_summary = json.loads(mcp_resp.json()["result"]["content"][0]["text"])
+    mcp_summary = json.loads(mcp_resp.json()["result"]["contents"][0]["text"])
     assert mcp_summary["total"] == rest_summary["total"]
     assert mcp_summary["by_category"] == rest_summary["by_category"]
 

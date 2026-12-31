@@ -34,6 +34,8 @@ class ToolDef:
     parameters: dict[str, Any]
     handler: ToolHandler
     read_only: bool = True
+    safe_write: bool = False
+    redact_audit_keys: tuple[str, ...] = ()
 
     @property
     def full_name(self) -> str:
@@ -63,6 +65,7 @@ class ToolDef:
             "openai_name": self.openai_name,
             "description": self.description,
             "read_only": self.read_only,
+            "safe_write": self.safe_write,
             "parameters": self.parameters,
         }
 
@@ -259,8 +262,9 @@ class ModuleRegistry:
                 "duration_ms": duration_ms,
             }
 
-        # Approval firewall: write/mutating tools never execute directly from an agent turn.
-        if not tool_def.read_only:
+        # Approval firewall: destructive/send write tools never execute directly from an agent turn.
+        # Reversible safe_write tools (e.g. labels, filing, drafts) execute directly with strict audit logging.
+        if not tool_def.read_only and not tool_def.safe_write:
             summary = f"Requested write tool {tool_def.full_name} by {actor}"
             approval = await create_approval(
                 db,
@@ -307,7 +311,7 @@ class ModuleRegistry:
                 "duration_ms": duration_ms,
             }
 
-        # Read-only tool: execute and audit.
+        # Read-only or strictly reversible safe_write tool: execute and audit.
         try:
             result = await tool_def.handler(args)
             status = "ok"
@@ -319,10 +323,15 @@ class ModuleRegistry:
             err_msg = str(exc)
 
         duration_ms = int((time.monotonic() - t0) * 1000)
+        audit_args = dict(args)
+        for key in tool_def.redact_audit_keys:
+            if key in audit_args:
+                audit_args[key] = "[redacted]"
         detail: dict[str, Any] = {
             "call_id": call_id,
-            "read_only": True,
-            "arguments": args,
+            "read_only": tool_def.read_only,
+            "safe_write": tool_def.safe_write,
+            "arguments": audit_args,
             "duration_ms": duration_ms,
         }
         if err_msg is not None:
@@ -343,7 +352,68 @@ class ModuleRegistry:
             "status": status,
             "name": tool_def.full_name,
             "module": tool_def.module,
-            "read_only": True,
+            "read_only": tool_def.read_only,
             "result": result,
+            "duration_ms": duration_ms,
+        }
+
+    async def execute_approved_tool(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        db: Database,
+        actor: str,
+        approval_id: str,
+        user_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Execute a previously approved write tool handler and record an audit entry.
+
+        Returns None if no registered tool matches `tool_name` (e.g. non-tool manual approvals).
+        """
+        tool_def = self.resolve_tool(tool_name)
+        if tool_def is None:
+            return None
+
+        principal = get_current_principal()
+        owner_id = user_id or (principal.user_id if principal is not None else ADMIN_USER_ID)
+        t0 = time.monotonic()
+
+        try:
+            result = await tool_def.handler(dict(args or {}))
+            status = "ok"
+            err_msg: str | None = None
+        except Exception as exc:
+            logger.exception("Approved tool %s (approval %s) failed", tool_def.full_name, approval_id)
+            result = {"error": str(exc)}
+            status = "error"
+            err_msg = str(exc)
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        detail: dict[str, Any] = {
+            "approval_id": approval_id,
+            "tool": tool_def.full_name,
+            "arguments": args,
+            "duration_ms": duration_ms,
+        }
+        if err_msg is not None:
+            detail["error"] = err_msg
+
+        await record_audit(
+            db,
+            user_id=owner_id,
+            actor=actor,
+            module=tool_def.module,
+            action="approval.executed",
+            target_type="approval",
+            target_id=approval_id,
+            status=status,
+            detail=detail,
+        )
+        return {
+            "status": status,
+            "tool": tool_def.full_name,
+            "result": result,
+            "error": err_msg,
             "duration_ms": duration_ms,
         }

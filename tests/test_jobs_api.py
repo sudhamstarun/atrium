@@ -50,7 +50,7 @@ async def test_jobs_api_lists_runs_and_enforces_409_overlap_guard(make_client) -
     reg_resp = await client.get("/v1/jobs", headers=AUTH_HEADERS)
     assert reg_resp.status_code == 200
     full_names = {j["full_name"] for j in reg_resp.json()["jobs"]}
-    assert {"testjobs.slow", "testjobs.classify", "mail.triage"} <= full_names
+    assert {"testjobs.slow", "testjobs.classify", "mail.autopilot", "mail.draft_watcher"} <= full_names
 
     # Unknown job -> 404
     assert (await client.post("/v1/jobs/nope.missing/run", headers=AUTH_HEADERS)).status_code == 404
