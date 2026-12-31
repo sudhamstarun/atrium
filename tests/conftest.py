@@ -53,6 +53,8 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "secrets_backend": "env",
         "api_token": TEST_TOKEN,
         "keyring_enabled": False,
+        "admin_email": "admin@example.com",
+        "admin_display_name": "Admin",
         "llm_provider": "auto",
         "llm_base_url": None,
         "llm_api_key": None,

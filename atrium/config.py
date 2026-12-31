@@ -80,7 +80,7 @@ class Settings(BaseSettings):
 
     # Multi-user identity, Passkeys (WebAuthn), and HttpOnly session cookies
     admin_email: str = "admin@example.com"
-    admin_display_name: str = "Tarun"
+    admin_display_name: str = "Admin"
     webauthn_rp_id: str = "localhost"
     webauthn_rp_name: str = "Atrium"
     webauthn_origins: str = "http://127.0.0.1:8000,http://localhost:8000"

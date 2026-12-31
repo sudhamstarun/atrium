@@ -29,7 +29,7 @@ from webauthn.helpers.structs import (
 from atrium.core.db import Database, new_id, utc_now_iso
 
 ADMIN_USER_ID = "usr_admin"
-ADMIN_DEFAULT_SLUG = "tarun"
+ADMIN_DEFAULT_SLUG = "admin"
 
 ALL_ADMIN_SCOPES: frozenset[str] = frozenset({"*"})
 DEFAULT_MEMBER_SCOPES: frozenset[str] = frozenset(
@@ -214,7 +214,7 @@ def principal_from_user_row(
 async def sync_admin_user_from_settings(db: Database, settings: Any) -> dict[str, Any]:
     """Ensure the seeded `usr_admin` row exists and reflects configured admin metadata."""
     email = (getattr(settings, "admin_email", "") or "admin@example.com").strip().lower()
-    display_name = (getattr(settings, "admin_display_name", "") or "Tarun").strip()
+    display_name = (getattr(settings, "admin_display_name", "") or "Admin").strip()
     existing = await db.fetchone("SELECT * FROM users WHERE id = ?", (ADMIN_USER_ID,))
     if existing is None:
         await db.execute(
@@ -254,7 +254,7 @@ async def get_admin_bootstrap_principal(db: Database) -> AuthPrincipal:
         user_id=ADMIN_USER_ID,
         slug=ADMIN_DEFAULT_SLUG,
         email="admin@example.com",
-        display_name="Tarun",
+        display_name="Admin",
         role="admin",
         scopes=ALL_ADMIN_SCOPES,
         auth_method="bootstrap_token",

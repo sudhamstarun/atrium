@@ -17,9 +17,9 @@ CREATE TABLE IF NOT EXISTS users (
 INSERT OR IGNORE INTO users (id, slug, email, display_name, role, active, created_at)
 VALUES (
     'usr_admin',
-    'tarun',
+    'admin',
     'admin@example.com',
-    'Tarun',
+    'Admin',
     'admin',
     1,
     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')

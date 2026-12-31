@@ -247,9 +247,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     else:
                         principal = AuthPrincipal(
                             user_id="usr_admin",
-                            slug="tarun",
+                            slug="admin",
                             email="admin@example.com",
-                            display_name="Tarun",
+                            display_name="Admin",
                             role="admin",
                             scopes=ALL_ADMIN_SCOPES,
                             auth_method="bootstrap_token",

@@ -98,7 +98,7 @@ async def _resolve_cli_user(
     await sync_admin_user_from_settings(db, settings)
     if not user_selector:
         row = await db.fetchone("SELECT id, slug FROM users WHERE id = ?", (ADMIN_USER_ID,))
-        return (row["id"], row["slug"]) if row else (ADMIN_USER_ID, "tarun")
+        return (row["id"], row["slug"]) if row else (ADMIN_USER_ID, "admin")
     cleaned = user_selector.strip().lower()
     row = await db.fetchone(
         "SELECT id, slug FROM users WHERE lower(email) = ? OR lower(slug) = ?",

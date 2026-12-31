@@ -295,7 +295,7 @@ def mail_secret_item_title(
     user_slug: str | None = None,
 ) -> str:
     """Namespace non-admin 1Password items while preserving existing admin items untouched."""
-    if user_id == ADMIN_USER_ID or not user_slug or user_slug == "tarun":
+    if user_id == ADMIN_USER_ID or not user_slug or user_slug == "admin":
         return f"Mail - {label}"
     return f"Mail - {user_slug} - {label}"
 
