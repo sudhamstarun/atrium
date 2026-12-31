@@ -94,6 +94,33 @@ def make_ollama_transport(
             return httpx.Response(200, json={"models": tag_models})
         if path == "/v1/chat/completions" and chat_handler is not None:
             return chat_handler(request)
+        if path == "/api/chat" and chat_handler is not None:
+            resp = chat_handler(request)
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/event-stream" in ctype or resp.content.startswith(b"data:"):
+                # Auto-adapt SSE chat_handler mocks to Ollama native /api/chat JSON.
+                parts: list[str] = []
+                for line in resp.content.decode("utf-8", errors="replace").splitlines():
+                    s = line.strip()
+                    if not s.startswith("data:"):
+                        continue
+                    data_str = s[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(chunk, dict):
+                        for ch in chunk.get("choices") or []:
+                            delta = ch.get("delta") or {}
+                            if delta.get("content"):
+                                parts.append(str(delta["content"]))
+                return httpx.Response(
+                    resp.status_code,
+                    json={"message": {"role": "assistant", "content": "".join(parts)}, "done": True},
+                )
+            return resp
         return httpx.Response(404, json={"error": f"Unhandled mock path: {path}"})
 
     return httpx.MockTransport(handler)

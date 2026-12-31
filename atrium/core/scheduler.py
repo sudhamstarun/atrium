@@ -72,20 +72,32 @@ class JobContext:
         model: str | None = None,
         temperature: float = 0.0,
         think: bool | None = None,
+        num_ctx: int | None = None,
+        num_predict: int | None = None,
     ) -> StreamResult:
-        """Run a fast structured-JSON completion pinned to the LOW GPU lane.
+        """Run a fast structured-JSON completion via Ollama native `/api/chat` on the LOW GPU lane.
 
-        Defaults to `settings.fast_model` (e.g. `gemma4:e4b`), `temperature=0.0`,
-        `think=settings.fast_model_think` (False), and `response_format={"type": "json_object"}`.
+        Uses `settings.fast_model` (e.g. `gemma4:e4b`), `temperature=0.0`,
+        `think=settings.fast_model_think`, `format="json"`, and `num_ctx=settings.fast_model_num_ctx`.
         """
         effective_think = self.settings.fast_model_think if think is None else think
-        return await self.llm.complete_chat(
+        effective_num_ctx = self.settings.fast_model_num_ctx if num_ctx is None else num_ctx
+        return await self.llm.complete_native_chat(
             model=model or self.settings.fast_model,
             messages=messages,
             priority=Priority.LOW,
             temperature=temperature,
-            response_format={"type": "json_object"},
+            format="json",
             think=effective_think,
+            num_ctx=effective_num_ctx,
+            num_predict=num_predict,
+        )
+
+    async def report_progress(self, data: dict[str, Any]) -> None:
+        """Persist live progress JSON on a running job row (visible in Jobs & Mail Ops)."""
+        await self.db.execute(
+            "UPDATE jobs SET result_json = ? WHERE id = ? AND status = 'running'",
+            (json.dumps(data), self.job_id),
         )
 
 
@@ -106,11 +118,21 @@ class Scheduler:
         self.settings = settings
         self._loop_tasks: list[asyncio.Task[None]] = []
         self._job_tasks: set[asyncio.Task[None]] = set()
+        self._tasks_by_id: dict[str, asyncio.Task[None]] = {}
         self._running_jobs: set[str] = set()
         self._stop_event = asyncio.Event()
 
     async def start(self) -> None:
         self._stop_event.clear()
+        # Sweep stale queued/running rows left behind by an unclean shutdown/restart.
+        await self.db.execute(
+            """
+            UPDATE jobs
+            SET status = 'cancelled', error = COALESCE(error, 'Interrupted by server restart'), finished_at = ?
+            WHERE status IN ('queued', 'running')
+            """,
+            (utc_now_iso(),),
+        )
         for job_def in self.registry.all_jobs():
             if job_def.interval_seconds is not None and job_def.interval_seconds > 0:
                 task = asyncio.create_task(
@@ -130,6 +152,7 @@ class Scheduler:
         await asyncio.gather(*self._loop_tasks, *self._job_tasks, return_exceptions=True)
         self._loop_tasks.clear()
         self._job_tasks.clear()
+        self._tasks_by_id.clear()
         self._running_jobs.clear()
 
     def get_job_def(self, full_name: str) -> JobDef | None:
@@ -224,8 +247,35 @@ class Scheduler:
             name=f"atrium-job:{job_def.full_name}:{job_id[:8]}",
         )
         self._job_tasks.add(task)
-        task.add_done_callback(self._job_tasks.discard)
+        self._tasks_by_id[job_id] = task
+
+        def _cleanup(done_task: asyncio.Task[None], jid: str = job_id) -> None:
+            self._job_tasks.discard(done_task)
+            self._tasks_by_id.pop(jid, None)
+
+        task.add_done_callback(_cleanup)
         return job_id
+
+    async def cancel_job(self, job_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:
+        """Request cooperative cancellation of a queued/running job (preserving partial result_json)."""
+        run = await self.get_job_run(job_id, user_id=user_id)
+        if run is None:
+            return None
+        if run["status"] not in ("queued", "running"):
+            return run
+        task = self._tasks_by_id.get(job_id)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+            except (asyncio.CancelledError, TimeoutError):
+                pass
+        else:
+            await self.db.execute(
+                "UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE id = ? AND status IN ('queued', 'running')",
+                (utc_now_iso(), job_id),
+            )
+        return await self.get_job_run(job_id, user_id=user_id)
 
     async def _execute_job(
         self,

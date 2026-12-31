@@ -263,6 +263,11 @@ async def test_autopilot_auto_draft_dedup_and_skip_noreply(tmp_path) -> None:
             triage_json = json.dumps(
                 {"category": "needs_attention", "confidence": 0.96, "urgency": 4, "needs_reply": True, "summary": "Coffee?", "action_hint": "Reply"}
             )
+            if request.url.path == "/api/chat":
+                return httpx.Response(
+                    200,
+                    json={"message": {"role": "assistant", "content": triage_json}, "done": True},
+                )
             return httpx.Response(
                 200,
                 content=make_sse_bytes([{"choices": [{"delta": {"content": triage_json}}]}]),
@@ -360,13 +365,13 @@ async def test_draft_watcher_dropbox_and_folder_move_learning(tmp_path) -> None:
         # 2. Folder move learning learns sender_email rule, NEVER from security_otp
         now = utc_now_iso()
         await db.execute(
-            "INSERT INTO mail_items (id, user_id, account_id, external_id, internet_msg_id, sender, sender_email, sender_domain, subject, snippet, category, confidence, urgency, summary, dismissed, triaged_at) "
-            "VALUES ('mv1', 'usr_admin', ?, '1', '<mv1@ex.com>', 'Bill <billing@acme.com>', 'billing@acme.com', 'acme.com', 'Invoice', 'Inv', 'noise', 0.9, 1, 'Inv', 0, ?)",
+            "INSERT INTO mail_items (id, user_id, account_id, external_id, internet_msg_id, sender, sender_email, sender_domain, subject, snippet, category, confidence, urgency, summary, dismissed, filed_label, triaged_at) "
+            "VALUES ('mv1', 'usr_admin', ?, '1', '<mv1@ex.com>', 'Bill <billing@acme.com>', 'billing@acme.com', 'acme.com', 'Invoice', 'Inv', 'noise', 0.9, 1, 'Inv', 0, 'Atrium/Noise', ?)",
             (acct["id"], now),
         )
         await db.execute(
-            "INSERT INTO mail_items (id, user_id, account_id, external_id, internet_msg_id, sender, sender_email, sender_domain, subject, snippet, category, confidence, urgency, summary, dismissed, triaged_at) "
-            "VALUES ('mv2', 'usr_admin', ?, '2', '<mv2@ex.com>', 'Auth <auth@bank.com>', 'auth@bank.com', 'bank.com', 'Code', '123', 'needs_attention', 0.9, 4, 'Code', 0, ?)",
+            "INSERT INTO mail_items (id, user_id, account_id, external_id, internet_msg_id, sender, sender_email, sender_domain, subject, snippet, category, confidence, urgency, summary, dismissed, filed_label, triaged_at) "
+            "VALUES ('mv2', 'usr_admin', ?, '2', '<mv2@ex.com>', 'Auth <auth@bank.com>', 'auth@bank.com', 'bank.com', 'Code', '123', 'needs_attention', 0.9, 4, 'Code', 0, 'Atrium/Attention', ?)",
             (acct["id"], now),
         )
 

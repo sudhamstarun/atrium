@@ -1027,6 +1027,21 @@ button:disabled {
   letter-spacing: 0.04em;
 }
 
+.ops-progress-track {
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--ctp-surface0);
+  overflow: hidden;
+}
+
+.ops-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ctp-peach);
+  transition: width 0.25s ease;
+}
+
 /* Draft Reply Modal */
 .modal-wide {
   max-width: 600px;

@@ -1893,6 +1893,101 @@ class ImapMailProvider:
                 except Exception:
                     pass
 
+    async def list_inbox_uids_since(self, *, since: datetime) -> list[str]:
+        """List INBOX UIDs (newest first) since `since` strictly read-only for `mail.backfill_sweep`."""
+        password = await self._load_password()
+        return await self._run_sync(self._list_inbox_uids_since_sync, password=password, since=since)
+
+    def _list_inbox_uids_since_sync(self, *, password: str, since: datetime) -> list[str]:
+        conn: imaplib.IMAP4_SSL | None = None
+        try:
+            conn = self._connect_and_login(password)
+            sel_st, _ = conn.select(_quote_mailbox(self.folder), readonly=True)
+            if sel_st != "OK":
+                raise MailProviderError(f"IMAP SELECT({self.folder!r}, readonly=True) failed: {sel_st}")
+            criteria = f"SINCE {since.astimezone(timezone.utc).strftime('%d-%b-%Y')}"
+            s_st, s_data = conn.uid("SEARCH", None, criteria)
+            if s_st != "OK":
+                raise MailProviderError(f"IMAP UID SEARCH failed ({criteria}): {s_st}")
+            raw_uids = s_data[0].split() if s_data and s_data[0] else []
+            return [str(u) for u in sorted((int(x) for x in raw_uids if x.isdigit()), reverse=True)]
+        except MailProviderError:
+            raise
+        except imaplib.IMAP4.error as exc:
+            raise MailProviderError(f"IMAP error for {self.email_address}: {exc}") from exc
+        except OSError as exc:
+            raise MailProviderError(f"IMAP network error for {self.host}:{self.port}: {exc}") from exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+
+    async def fetch_inbox_messages_by_uids(
+        self,
+        *,
+        uids: list[str],
+        max_body_chars: int = 1500,
+    ) -> list[RawMessage]:
+        """Fetch a bounded batch of INBOX messages strictly read-only (`BODY.PEEK[]`), releasing IMAP afterward."""
+        if not uids:
+            return []
+        password = await self._load_password()
+        return await self._run_sync(
+            self._fetch_inbox_messages_by_uids_sync,
+            password=password,
+            uids=uids,
+            max_body_chars=max_body_chars,
+        )
+
+    def _fetch_inbox_messages_by_uids_sync(
+        self,
+        *,
+        password: str,
+        uids: list[str],
+        max_body_chars: int,
+    ) -> list[RawMessage]:
+        conn: imaplib.IMAP4_SSL | None = None
+        messages: list[RawMessage] = []
+        is_gmail = "gmail" in (self.host or "").lower()
+        try:
+            conn = self._connect_and_login(password)
+            sel_st, _ = conn.select(_quote_mailbox(self.folder), readonly=True)
+            if sel_st != "OK":
+                raise MailProviderError(f"IMAP SELECT({self.folder!r}, readonly=True) failed: {sel_st}")
+            uv = _parse_uidvalidity(conn)
+            for uid in uids:
+                if not str(uid).isdigit():
+                    continue
+                f_status, f_data = conn.uid("FETCH", str(uid), "(BODY.PEEK[])")
+                if f_status != "OK":
+                    continue
+                raw_bytes = _extract_raw_rfc822(f_data)
+                if not raw_bytes:
+                    continue
+                msg, _truncated = _parse_raw_message_obj(
+                    raw_bytes=raw_bytes,
+                    uid=uid,
+                    uidvalidity=uv,
+                    max_body_chars=max_body_chars,
+                    is_gmail=is_gmail,
+                )
+                messages.append(msg)
+            return messages
+        except MailProviderError:
+            raise
+        except imaplib.IMAP4.error as exc:
+            raise MailProviderError(f"IMAP error for {self.email_address}: {exc}") from exc
+        except OSError as exc:
+            raise MailProviderError(f"IMAP network error for {self.host}:{self.port}: {exc}") from exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+
     async def list_draft_trigger_messages(self, *, folder: str = "Atrium/Draft") -> list[DraftTriggerMessage]:
         password = await self._load_password()
         return await self._run_sync(self._list_draft_trigger_sync, password=password, folder=folder)

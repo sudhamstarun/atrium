@@ -119,6 +119,13 @@ const ui = {
   opsStyleSourceBadge: $("opsStyleSourceBadge"),
   opsMailStyleInput: $("opsMailStyleInput"),
   opsMailStyleSaveBtn: $("opsMailStyleSaveBtn"),
+  backfillStateBadge: $("backfillStateBadge"),
+  backfillLookbackSelect: $("backfillLookbackSelect"),
+  backfillStartBtn: $("backfillStartBtn"),
+  backfillCancelBtn: $("backfillCancelBtn"),
+  backfillProgressWrap: $("backfillProgressWrap"),
+  backfillProgressBar: $("backfillProgressBar"),
+  backfillProgressMeta: $("backfillProgressMeta"),
 
   jobsRefreshBtn: $("jobsRefreshBtn"),
   jobsRegistered: $("jobsRegistered"),
@@ -1130,6 +1137,9 @@ function renderMailOps() {
     }
   }
 
+  // 1b. Backfill Sweep Progress & Controls
+  renderBackfillPanel(status);
+
   // Errors strip
   const errored = accounts.filter((a) => a.last_error);
   if (errored.length) {
@@ -1373,6 +1383,95 @@ function renderOpsRules() {
         )
       )
     );
+  }
+}
+
+let backfillPollTimer = null;
+
+function renderBackfillPanel(status) {
+  if (!ui.backfillStateBadge) return;
+  const running = Boolean(status.backfill_running);
+  const last = status.backfill_last_run;
+  const res = last && last.result;
+
+  if (running) {
+    ui.backfillStateBadge.textContent = "Running";
+    ui.backfillStateBadge.className = "badge badge-warn";
+    if (ui.backfillStartBtn) ui.backfillStartBtn.disabled = true;
+    if (ui.backfillCancelBtn) {
+      ui.backfillCancelBtn.hidden = false;
+      ui.backfillCancelBtn.disabled = false;
+    }
+    if (!backfillPollTimer) {
+      backfillPollTimer = setTimeout(async () => {
+        backfillPollTimer = null;
+        if (state.activeTab === "inbox") await loadInbox();
+      }, 2500);
+    }
+  } else {
+    if (backfillPollTimer) {
+      clearTimeout(backfillPollTimer);
+      backfillPollTimer = null;
+    }
+    const label = last ? (last.status === "succeeded" ? "Complete" : last.status) : "Idle";
+    ui.backfillStateBadge.textContent = label;
+    ui.backfillStateBadge.className = `badge ${last && last.status === "succeeded" ? "badge-ok" : (last && last.status === "failed" ? "badge-err" : "")}`;
+    if (ui.backfillStartBtn) ui.backfillStartBtn.disabled = false;
+    if (ui.backfillCancelBtn) ui.backfillCancelBtn.hidden = true;
+  }
+
+  if (ui.backfillProgressWrap && res) {
+    ui.backfillProgressWrap.hidden = false;
+    const total = Number(res.total || 0);
+    const processed = Number(res.processed || 0);
+    const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (running ? 0 : 100);
+    if (ui.backfillProgressBar) ui.backfillProgressBar.style.width = `${pct}%`;
+    if (ui.backfillProgressMeta) {
+      const parts = [];
+      if (res.current_account) parts.push(res.current_account);
+      parts.push(total > 0 ? `${processed} / ${total} (${pct}%)` : `${processed} processed`);
+      parts.push(`filed ${Number(res.filed || 0)}`);
+      parts.push(`labeled ${Number(res.labeled || 0)}`);
+      parts.push(`cache ${Number(res.cache_hits || 0)}`);
+      parts.push(`rules ${Number(res.rule_hits || 0)}`);
+      if (Number(res.errors || 0) > 0) parts.push(`errors ${Number(res.errors || 0)}`);
+      if (res.rate_per_sec) parts.push(`${res.rate_per_sec}/s`);
+      ui.backfillProgressMeta.textContent = parts.join(" · ");
+    }
+  } else if (ui.backfillProgressWrap) {
+    ui.backfillProgressWrap.hidden = true;
+  }
+}
+
+async function handleStartBackfillSweep() {
+  const days = Number((ui.backfillLookbackSelect && ui.backfillLookbackSelect.value) || 180);
+  if (ui.backfillStartBtn) ui.backfillStartBtn.disabled = true;
+  try {
+    await apiFetch("/v1/jobs/mail.backfill_sweep/run", {
+      method: "POST",
+      body: { payload: { lookback_days: days, batch_size: 25, use_bulk_cache: true, escalate_smart_model: false } },
+    });
+    toast(`Started ${days}-day backfill sweep.`, "ok");
+    await loadInbox();
+  } catch (err) {
+    if (err.status === 409) toast("Backfill sweep is already running.", "warn");
+    else toast(`Sweep failed to start: ${err.message}`, "err");
+    if (ui.backfillStartBtn) ui.backfillStartBtn.disabled = false;
+  }
+}
+
+async function handleCancelBackfillSweep() {
+  const status = state.mail.autopilotStatus || {};
+  const jobId = status.backfill_last_run && status.backfill_last_run.job_id;
+  if (!jobId) return;
+  if (ui.backfillCancelBtn) ui.backfillCancelBtn.disabled = true;
+  try {
+    await apiFetch(`/v1/jobs/runs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+    toast("Backfill sweep paused — progress saved.", "ok");
+    await loadInbox();
+  } catch (err) {
+    toast(`Pause failed: ${err.message}`, "err");
+    if (ui.backfillCancelBtn) ui.backfillCancelBtn.disabled = false;
   }
 }
 
@@ -1893,11 +1992,31 @@ function renderJobs() {
             el("span", { className: "job-name", text: label }),
             el("span", { className: `badge ${statusBadgeClass(run.status)}`, text: run.status })
           ),
-          el("span", {
-            className: "muted mono",
-            style: "font-size:12px;",
-            text: `${formatDuration(run.started_at, run.finished_at)} · ${relativeTime(run.created_at)}`,
-          })
+          el("div", { style: "display:flex;align-items:center;gap:8px;" },
+            (run.status === "queued" || run.status === "running")
+              ? el("button", {
+                  type: "button",
+                  className: "btn btn-danger btn-sm",
+                  text: "Cancel",
+                  onClick: async (e) => {
+                    e.target.disabled = true;
+                    try {
+                      await apiFetch(`/v1/jobs/runs/${encodeURIComponent(run.id)}/cancel`, { method: "POST" });
+                      toast(`Cancelled ${label}.`, "ok");
+                      await loadJobs();
+                    } catch (err) {
+                      toast(`Cancel failed: ${err.message}`, "err");
+                      e.target.disabled = false;
+                    }
+                  },
+                })
+              : null,
+            el("span", {
+              className: "muted mono",
+              style: "font-size:12px;",
+              text: `${formatDuration(run.started_at, run.finished_at)} · ${relativeTime(run.created_at)}`,
+            })
+          )
         ),
         errorEl,
         detailsEl
@@ -2455,6 +2574,8 @@ function bindEvents() {
     });
   }
   if (ui.opsMailStyleSaveBtn) ui.opsMailStyleSaveBtn.addEventListener("click", handleSaveOpsMailStyle);
+  if (ui.backfillStartBtn) ui.backfillStartBtn.addEventListener("click", handleStartBackfillSweep);
+  if (ui.backfillCancelBtn) ui.backfillCancelBtn.addEventListener("click", handleCancelBackfillSweep);
 
   // Jobs & Activity controls
   ui.jobsRefreshBtn.addEventListener("click", loadJobs);

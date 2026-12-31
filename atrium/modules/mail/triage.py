@@ -77,6 +77,33 @@ class TriageResult(BaseModel):
     action_hint: str | None = None
 
 
+_CATEGORY_SYNONYMS: dict[str, str] = {
+    "subscriptions": "reading",
+    "subscription": "reading",
+    "newsletter": "reading",
+    "newsletters": "reading",
+    "marketing": "noise",
+    "promotion": "noise",
+    "promotions": "noise",
+    "promo": "noise",
+    "social": "noise",
+    "spam": "noise",
+    "action_needed": "needs_attention",
+    "action_required": "needs_attention",
+    "urgent": "needs_attention",
+    "important": "needs_attention",
+    "receipt": "finance",
+    "receipts": "finance",
+    "invoice": "finance",
+    "invoices": "finance",
+    "shipping": "deliveries",
+    "delivery": "deliveries",
+    "travel": "deliveries",
+    "otp": "security_otp",
+    "job": "jobs",
+}
+
+
 def parse_triage_json(
     raw_text: str,
     fallback_subject: str,
@@ -99,6 +126,10 @@ def parse_triage_json(
             raise ValueError("Triage JSON must be an object.")
         if "confidence" not in data:
             data["confidence"] = 0.0
+        raw_cat = data.get("category")
+        if isinstance(raw_cat, str):
+            norm_cat = raw_cat.strip().lower().replace("-", "_").replace(" ", "_")
+            data["category"] = _CATEGORY_SYNONYMS.get(norm_cat, norm_cat)
         result = TriageResult.model_validate(data)
         if not result.summary.strip():
             result.summary = fallback_subject[:140]
@@ -286,7 +317,7 @@ async def retriage_stored_item(
         is_bulk=bool(item.get("is_bulk")),
         body_text=body_text,
     )
-    completion = await llm.complete_chat(
+    completion = await llm.complete_native_chat(
         model=settings.fast_model,
         messages=[
             {"role": "system", "content": TRIAGE_SYSTEM_PROMPT},
@@ -294,8 +325,9 @@ async def retriage_stored_item(
         ],
         priority=Priority.HIGH,
         temperature=0.0,
-        response_format={"type": "json_object"},
+        format="json",
         think=settings.fast_model_think,
+        num_ctx=settings.fast_model_num_ctx,
     )
     raw_json = completion.content or ""
     parsed = parse_triage_json(

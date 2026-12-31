@@ -59,6 +59,19 @@ async def get_job_run(request: Request, job_id: str) -> dict[str, Any]:
     return {"run": run}
 
 
+@router.post("/runs/{job_id}/cancel")
+async def cancel_job_run(request: Request, job_id: str) -> dict[str, Any]:
+    principal = _req_jobs_scope()
+    scheduler: Scheduler = request.app.state.scheduler
+    run = await scheduler.cancel_job(
+        job_id,
+        user_id=None if principal.is_admin else principal.user_id,
+    )
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Job run {job_id!r} not found.")
+    return {"run": run}
+
+
 @router.post("/{full_name}/run", status_code=202)
 async def trigger_job(
     request: Request,

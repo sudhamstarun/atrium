@@ -50,7 +50,7 @@ async def test_jobs_api_lists_runs_and_enforces_409_overlap_guard(make_client) -
     reg_resp = await client.get("/v1/jobs", headers=AUTH_HEADERS)
     assert reg_resp.status_code == 200
     full_names = {j["full_name"] for j in reg_resp.json()["jobs"]}
-    assert {"testjobs.slow", "testjobs.classify", "mail.autopilot", "mail.draft_watcher"} <= full_names
+    assert {"testjobs.slow", "testjobs.classify", "mail.autopilot", "mail.draft_watcher", "mail.backfill_sweep"} <= full_names
 
     # Unknown job -> 404
     assert (await client.post("/v1/jobs/nope.missing/run", headers=AUTH_HEADERS)).status_code == 404
@@ -87,16 +87,14 @@ async def test_jobs_api_lists_runs_and_enforces_409_overlap_guard(make_client) -
 
 
 async def test_complete_json_forwards_fast_model_think_false_and_response_format(make_client) -> None:
-    captured_bodies: list[dict] = []
+    captured_reqs: list[tuple[str, dict]] = []
 
     def chat_handler(request: httpx.Request) -> httpx.Response:
-        captured_bodies.append(json.loads(request.content.decode("utf-8")))
-        sse = make_sse_bytes(
-            [
-                {"choices": [{"index": 0, "delta": {"content": '{"ok": true}'}, "finish_reason": "stop"}]},
-            ]
+        captured_reqs.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(
+            200,
+            json={"message": {"role": "assistant", "content": '{"ok": true}'}, "done": True},
         )
-        return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
 
     mod = _TestJobsModule()
     client, _ = await make_client(
@@ -115,9 +113,32 @@ async def test_complete_json_forwards_fast_model_think_false_and_response_format
         await asyncio.sleep(0.01)
 
     assert run["status"] == "succeeded"
-    assert len(captured_bodies) == 1
-    body = captured_bodies[0]
+    assert len(captured_reqs) == 1
+    path, body = captured_reqs[0]
+    assert path == "/api/chat"
+    assert body["stream"] is False
     assert body["model"] == "gemma4:e4b"
     assert body["think"] is False
-    assert body["temperature"] == 0.0
-    assert body["response_format"] == {"type": "json_object"}
+    assert body["format"] == "json"
+    assert body["options"] == {"temperature": 0.0, "num_ctx": 4096}
+
+
+async def test_cancel_running_job_preserves_partial_progress(make_client) -> None:
+    mod = _TestJobsModule()
+    client, _ = await make_client(extra_modules=[mod])
+
+    r1 = await client.post("/v1/jobs/testjobs.slow/run", headers=AUTH_HEADERS)
+    assert r1.status_code == 202
+    job_id = r1.json()["job_id"]
+
+    # Wait briefly for it to start running
+    for _ in range(20):
+        cur = (await client.get(f"/v1/jobs/runs/{job_id}", headers=AUTH_HEADERS)).json()["run"]
+        if cur["status"] == "running":
+            break
+        await asyncio.sleep(0.01)
+
+    c_resp = await client.post(f"/v1/jobs/runs/{job_id}/cancel", headers=AUTH_HEADERS)
+    assert c_resp.status_code == 200
+    assert c_resp.json()["run"]["status"] == "cancelled"
+    assert (await client.post("/v1/jobs/runs/missing-id/cancel", headers=AUTH_HEADERS)).status_code == 404

@@ -3,7 +3,7 @@
  * ALL /v1/*, /mcp*, and /health requests are strictly network-only.
  */
 
-const CACHE_NAME = "atrium-shell-v4";
+const CACHE_NAME = "atrium-shell-v5";
 const SHELL_ASSETS = [
   "/ui",
   "/manifest.json",

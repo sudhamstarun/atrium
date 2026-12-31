@@ -392,3 +392,68 @@ class LLMClient:
             if event["type"] == "result":
                 final = event["result"]
         return final
+
+    async def complete_native_chat(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        priority: Priority = Priority.LOW,
+        temperature: float | None = None,
+        format: str | dict[str, Any] | None = "json",
+        think: bool | None = None,
+        num_ctx: int | None = None,
+        num_predict: int | None = None,
+    ) -> StreamResult:
+        """Non-streaming call to Ollama native `/api/chat` (honors `think` and `options.num_ctx`)."""
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+        }
+        if format is not None:
+            payload["format"] = format
+        if think is not None:
+            payload["think"] = think
+        options: dict[str, Any] = {}
+        if temperature is not None:
+            options["temperature"] = temperature
+        if num_ctx is not None:
+            options["num_ctx"] = num_ctx
+        if num_predict is not None:
+            options["num_predict"] = num_predict
+        if options:
+            payload["options"] = options
+
+        async with self.acquire_slot(priority):
+            try:
+                resp = await self.client.post("/api/chat", json=payload)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                raise OllamaUnavailableError(self._unavailable_message()) from exc
+            except httpx.ReadTimeout as exc:
+                raise OllamaRequestError(
+                    f"Ollama native chat timed out after {self.timeout_seconds}s."
+                ) from exc
+
+            if resp.status_code >= 400:
+                detail = resp.text[:400]
+                raise OllamaRequestError(f"Ollama returned HTTP {resp.status_code}: {detail}")
+
+            data = resp.json()
+            msg = data.get("message") or {}
+            content = str(msg.get("content") or "")
+            usage: dict[str, int] | None = None
+            if data.get("prompt_eval_count") is not None or data.get("eval_count") is not None:
+                p_tok = int(data.get("prompt_eval_count") or 0)
+                c_tok = int(data.get("eval_count") or 0)
+                usage = {
+                    "prompt_tokens": p_tok,
+                    "completion_tokens": c_tok,
+                    "total_tokens": p_tok + c_tok,
+                }
+            return StreamResult(
+                content=content,
+                tool_calls=[],
+                finish_reason=data.get("done_reason"),
+                usage=usage,
+            )

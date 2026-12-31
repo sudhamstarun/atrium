@@ -28,6 +28,7 @@ from atrium.core.registry import AtriumModule, JobDef, ResourceDef, ToolDef
 from atrium.core.scheduler import JobAlreadyRunningError, JobContext, Scheduler
 from atrium.core.secrets import SecretStore
 from atrium.modules.mail.attachments import extract_attachment_content
+from atrium.modules.mail.backfill import run_backfill_sweep
 from atrium.modules.mail.drafting import (
     create_manual_draft,
     delete_draft,
@@ -413,6 +414,17 @@ class MailModule(AtriumModule):
                 description="Fast 2-minute watcher polling Atrium/Draft to draft replies and return emails to INBOX.",
                 handler=self._run_draft_watcher_job,
                 interval_seconds=watcher_interval,
+                run_on_startup=False,
+            ),
+            JobDef(
+                module=self.name,
+                name="backfill_sweep",
+                description=(
+                    "Resumable historical INBOX sweep (bounded lookback, bulk-sender cache, "
+                    "live progress, safe cancellation; never touches delta cursors or auto-drafts)."
+                ),
+                handler=self._run_backfill_sweep_job,
+                interval_seconds=None,
                 run_on_startup=False,
             ),
         ]
@@ -1445,9 +1457,36 @@ class MailModule(AtriumModule):
                         "created_at": row["created_at"],
                     }
                 )
+            last_bf = await self._db.fetchone(
+                """
+                SELECT id, name, status, result_json, error, started_at, finished_at, created_at
+                FROM jobs
+                WHERE module = 'mail' AND name = 'backfill_sweep' AND user_id = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (principal.user_id,),
+            )
+            backfill_last_run = None
+            if last_bf is not None:
+                raw_bf = last_bf.get("result_json")
+                try:
+                    parsed_bf = json.loads(raw_bf) if raw_bf else None
+                except json.JSONDecodeError:
+                    parsed_bf = None
+                backfill_last_run = {
+                    "job_id": last_bf["id"],
+                    "status": last_bf["status"],
+                    "result": parsed_bf,
+                    "error": last_bf["error"],
+                    "started_at": last_bf["started_at"],
+                    "finished_at": last_bf["finished_at"],
+                }
             return {
                 "running": scheduler.is_job_running("mail.autopilot"),
                 "draft_watcher_running": scheduler.is_job_running("mail.draft_watcher"),
+                "backfill_running": scheduler.is_job_running("mail.backfill_sweep"),
+                "backfill_last_run": backfill_last_run,
                 "default_filing_mode": self._settings.mail_filing_mode,
                 "otp_expiry_minutes": self._settings.mail_otp_expiry_minutes,
                 "last_run": last_run,
@@ -1783,6 +1822,29 @@ class MailModule(AtriumModule):
             "processed": processed,
             "errors": errors,
         }
+
+    async def _run_backfill_sweep_job(self, ctx: JobContext) -> dict[str, Any]:
+        payload = ctx.payload or {}
+        target_user_id = payload.get("user_id")
+        target_account = payload.get("account")
+        clauses = ["enabled = 1"]
+        params: list[Any] = []
+        if target_user_id:
+            clauses.append("user_id = ?")
+            params.append(target_user_id)
+        if target_account:
+            clauses.append("(label = ? OR id = ?)")
+            params.extend([str(target_account), str(target_account)])
+        rows = await self._db.fetchall(
+            f"SELECT * FROM mail_accounts WHERE {' AND '.join(clauses)} ORDER BY created_at ASC",
+            tuple(params),
+        )
+        return await run_backfill_sweep(
+            ctx,
+            accounts=rows,
+            provider_factory=self._provider_factory,
+            secret_store=self._secret_store,
+        )
 
     def _prune_device_flows(self) -> None:
         now = time.monotonic()

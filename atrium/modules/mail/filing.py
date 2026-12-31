@@ -830,6 +830,11 @@ async def sync_folder_feedback(
             continue
         if row["category"] == move.new_category:
             continue
+        # Only learn when a message that Atrium ALREADY filed into a specific label
+        # was moved elsewhere — never misread stale leftover labels on freshly re-triaged rows.
+        prev_label = (row.get("filed_label") or "").strip()
+        if not prev_label or prev_label == move.new_label:
+            continue
 
         # Update local mail_items row to match the folder the user moved it into.
         if move.moved_external_id and move.moved_external_id != str(row["external_id"]):

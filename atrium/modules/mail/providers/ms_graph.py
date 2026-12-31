@@ -413,13 +413,7 @@ class MsGraphMailProvider:
         access_token = await self._acquire_access_token()
         headers = self._headers(access_token, text_body=True)
 
-        resume_next_link = cursor.get("next_link")
-        delta_link = cursor.get("delta_link")
-        if resume_next_link:
-            next_url: str | None = str(resume_next_link)
-        elif delta_link:
-            next_url = str(delta_link)
-        else:
+        def _initial_delta_url() -> str:
             since_iso = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
             )
@@ -428,12 +422,23 @@ class MsGraphMailProvider:
                 "id,internetMessageId,subject,from,replyTo,toRecipients,ccRecipients,"
                 "receivedDateTime,bodyPreview,body,internetMessageHeaders,webLink,hasAttachments"
             )
-            next_url = f"{DELTA_ENDPOINT}?$filter={flt}&$select={sel}&$top={min(max_messages, 50)}"
+            return f"{DELTA_ENDPOINT}?$filter={flt}&$select={sel}&$top={min(max_messages, 50)}"
+
+        resume_next_link = cursor.get("next_link")
+        delta_link = cursor.get("delta_link")
+        used_saved_cursor = bool(resume_next_link or delta_link)
+        if resume_next_link:
+            next_url: str | None = str(resume_next_link)
+        elif delta_link:
+            next_url = str(delta_link)
+        else:
+            next_url = _initial_delta_url()
 
         messages: list[RawMessage] = []
         removed_external_ids: list[str] = []
         new_delta_link: str | None = delta_link
         new_next_link: str | None = None
+        cursor_reset_done = False
 
         async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
             while next_url and len(messages) < max_messages:
@@ -441,6 +446,23 @@ class MsGraphMailProvider:
                     resp = await client.get(next_url, headers=headers)
                 except httpx.HTTPError as exc:
                     raise MailProviderError(f"Microsoft Graph request error: {exc}") from exc
+
+                if resp.status_code == 410 and used_saved_cursor and not cursor_reset_done:
+                    # Exchange expired the delta generation (e.g. after a bulk archive/move).
+                    # Reset once to a fresh lookback delta query cleanly.
+                    logger.warning(
+                        "Microsoft Graph 410 SyncStateNotFound for %s; resetting delta cursor.",
+                        self.label,
+                    )
+                    cursor_reset_done = True
+                    used_saved_cursor = False
+                    resume_next_link = None
+                    new_delta_link = None
+                    new_next_link = None
+                    messages.clear()
+                    removed_external_ids.clear()
+                    next_url = _initial_delta_url()
+                    continue
 
                 if resp.status_code == 401:
                     raise MailProviderError("Microsoft Graph returned 401 Unauthorized (token expired/revoked).")
@@ -1495,6 +1517,86 @@ class MsGraphMailProvider:
                         break
                 next_url = data.get("@odata.nextLink")
         return entries
+
+    async def list_inbox_page_since(
+        self,
+        *,
+        since: datetime,
+        page_size: int = 25,
+        max_body_chars: int = 1500,
+        next_url: str | None = None,
+    ) -> tuple[list[RawMessage], str | None, int | None]:
+        """Paginated non-delta INBOX listing for `mail.backfill_sweep` (never touches delta cursors)."""
+        access_token = await self._acquire_access_token()
+        headers = self._headers(access_token, text_body=True)
+        total_estimate: int | None = None
+        since_iso = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
+            if next_url is None:
+                c_resp = await client.get(
+                    f"{GRAPH_BASE_URL}/me/mailFolders/inbox/messages/$count?$filter={quote(f'receivedDateTime ge {since_iso}', safe='')}",
+                    headers={**self._headers(access_token), "ConsistencyLevel": "eventual"},
+                )
+                if c_resp.status_code == 200 and c_resp.text.strip().isdigit():
+                    total_estimate = int(c_resp.text.strip())
+                sel = (
+                    "id,internetMessageId,subject,from,replyTo,toRecipients,ccRecipients,"
+                    "receivedDateTime,bodyPreview,body,internetMessageHeaders,webLink,hasAttachments"
+                )
+                target_url = (
+                    f"{GRAPH_BASE_URL}/me/mailFolders/inbox/messages"
+                    f"?$filter={quote(f'receivedDateTime ge {since_iso}', safe='')}"
+                    f"&$select={sel}&$orderby=receivedDateTime desc&$top={max(1, min(int(page_size), 50))}"
+                )
+            else:
+                target_url = next_url
+
+            resp = await client.get(target_url, headers=headers)
+            if resp.status_code >= 400:
+                raise MailProviderError(
+                    f"Microsoft Graph backfill list failed (HTTP {resp.status_code}): {resp.text[:300]}"
+                )
+            data = resp.json()
+            messages: list[RawMessage] = []
+            for item in data.get("value") or []:
+                msg_id = str(item.get("id") or "")
+                if not msg_id:
+                    continue
+                body_obj = item.get("body") or {}
+                ctype = (body_obj.get("contentType") or "text").lower()
+                raw_content = body_obj.get("content") or item.get("bodyPreview") or ""
+                body_text = clean_and_truncate(raw_content, is_html=(ctype == "html"), max_chars=max_body_chars)
+                snippet = (item.get("bodyPreview") or "").strip() or make_snippet(body_text)
+                formatted_sender = _format_sender(item)
+                raw_addr = ((item.get("from") or {}).get("emailAddress") or {}).get("address") or ""
+                sender_email, sender_domain = parse_sender_identity(raw_addr or formatted_sender)
+                is_bulk, unsubscribe_url, in_reply_to, references = _extract_graph_headers(item)
+                imsg_id = item.get("internetMessageId")
+                raw_web_link = str(item.get("webLink") or "").strip()
+                messages.append(
+                    RawMessage(
+                        external_id=msg_id,
+                        internet_msg_id=imsg_id,
+                        in_reply_to=in_reply_to,
+                        references=references,
+                        thread_root_id=extract_thread_root_id(imsg_id, in_reply_to, references),
+                        sender=formatted_sender,
+                        sender_email=sender_email,
+                        sender_domain=sender_domain,
+                        reply_to=_extract_reply_to(item),
+                        to_addresses=_format_recipients(item.get("toRecipients")),
+                        cc_addresses=_format_recipients(item.get("ccRecipients")),
+                        web_link=raw_web_link if raw_web_link.lower().startswith("https://") else None,
+                        has_attachments=bool(item.get("hasAttachments")),
+                        is_bulk=is_bulk,
+                        unsubscribe_url=unsubscribe_url,
+                        subject=(item.get("subject") or "").strip() or "(no subject)",
+                        body_text=body_text,
+                        received_at=item.get("receivedDateTime"),
+                        snippet=make_snippet(snippet),
+                    )
+                )
+            return messages, data.get("@odata.nextLink"), total_estimate
 
     async def list_draft_trigger_messages(self, *, folder: str = "Atrium/Draft") -> list[DraftTriggerMessage]:
         access_token = await self._acquire_access_token()

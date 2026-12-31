@@ -29,7 +29,8 @@ class Settings(BaseSettings):
     ollama_url: str = "http://127.0.0.1:11434"
     model: str = "muse-glimmer:30b-mlx"
     fast_model: str = "gemma4:e4b"
-    fast_model_think: bool = True
+    fast_model_think: bool = False
+    fast_model_num_ctx: int = Field(default=4096, ge=512, le=65536)
     ollama_timeout_seconds: float = Field(default=120.0, gt=0)
 
     db_path: Path = _DEFAULT_DB_PATH
