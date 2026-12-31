@@ -716,10 +716,14 @@ async def process_draft_trigger_folder(
                 )
                 moved_ref = str(f_res.get("message_ref") or detail.message_ref)
             if apply_labels_fn is not None:
-                tag = attention_label if account.get("provider") == "imap" else f"{(settings.mail_label_prefix or 'Atrium').strip()}: Attention"
+                if settings.mail_layout == "minimal":
+                    add_tags = []
+                else:
+                    tag = attention_label if account.get("provider") == "imap" else f"{(settings.mail_label_prefix or 'Atrium').strip()}: Attention"
+                    add_tags = [tag]
                 await apply_labels_fn(
                     message_ref=moved_ref,
-                    add_labels=[tag],
+                    add_labels=add_tags,
                     remove_labels=[target_folder],
                     flag=True,
                 )

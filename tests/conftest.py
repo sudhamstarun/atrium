@@ -60,6 +60,8 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "scheduler_enabled": False,
         "mcp_enabled": True,
         "mail_enabled": True,
+        "mail_layout": "atrium",
+        "mail_draft_folder_name": "Atrium/Draft",
     }
     defaults.update(overrides)
     return Settings(**defaults)

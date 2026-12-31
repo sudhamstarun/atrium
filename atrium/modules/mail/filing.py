@@ -69,8 +69,31 @@ def master_category_definitions(label_prefix: str = "Atrium") -> list[dict[str, 
     ]
 
 
-def feedback_folder_map(label_prefix: str = "Atrium") -> dict[str, str]:
-    """Return `{category: label}` for all feedback-monitored buckets (e.g. `{'noise': 'Atrium/Noise'}`)."""
+# Minimal 4-folder layout mapping (identical flat top-level folders across Gmail & Outlook).
+# Internal SQLite categories remain granular for rules & future jobs.
+MINIMAL_FOLDER_MAP: dict[str, str] = {
+    "needs_attention": "INBOX",
+    "security_otp": "Archive",
+    "finance": "Records",
+    "deliveries": "Records",
+    "paper_trail": "Records",
+    "reading": "Reading",
+    "jobs": "Reading",
+    "noise": "Archive",
+}
+
+# Canonical category learned when user manually moves an email into a minimal flat folder.
+MINIMAL_FEEDBACK_MAP: dict[str, str] = {
+    "finance": "Records",
+    "reading": "Reading",
+    "noise": "Noise",
+}
+
+
+def feedback_folder_map(label_prefix: str = "Atrium", *, layout: str = "atrium") -> dict[str, str]:
+    """Return `{category: label}` for feedback-monitored folders."""
+    if layout == "minimal":
+        return dict(MINIMAL_FEEDBACK_MAP)
     prefix = (label_prefix or "Atrium").strip() or "Atrium"
     return {cat: f"{prefix}/{BUCKET_SUFFIXES[cat]}" for cat in ACTIVE_TAG_CATEGORIES}
 
@@ -105,6 +128,7 @@ def plan_filing_action(
     nested_folders: bool = False,
     previous_label: str | None = None,
     internet_msg_id: str | None = None,
+    layout: str = "atrium",
 ) -> FilingAction:
     """Pure planner mapping triage classification + mode to a safe reversible FilingAction.
 
@@ -119,8 +143,19 @@ def plan_filing_action(
     effective_category = category if (category in BUCKET_SUFFIXES and confidence >= min_confidence) else "needs_attention"
     suffix = BUCKET_SUFFIXES[effective_category]
     prefix = (label_prefix or "Atrium").strip() or "Atrium"
-    label = f"{prefix}/{suffix}"
-    folder_name = f"{prefix} - {suffix}"
+    is_minimal = layout == "minimal"
+    if is_minimal:
+        label = MINIMAL_FOLDER_MAP[effective_category]
+        folder_name = label
+        parent_folder = None
+        child_folder = None
+        use_nested = False
+    else:
+        label = f"{prefix}/{suffix}"
+        folder_name = f"{prefix} - {suffix}"
+        parent_folder = prefix
+        child_folder = suffix
+        use_nested = nested_folders
     color = OUTLOOK_CATEGORY_COLORS.get(effective_category, "preset12")
     should_flag = effective_category == "needs_attention" and int(urgency or 1) >= int(flag_min_urgency)
 
@@ -128,9 +163,9 @@ def plan_filing_action(
         "label": label,
         "folder_name": folder_name,
         "category_color": color,
-        "parent_folder": prefix,
-        "child_folder": suffix,
-        "nested_folder": nested_folders,
+        "parent_folder": parent_folder,
+        "child_folder": child_folder,
+        "nested_folder": use_nested,
         "previous_label": previous_label if previous_label and previous_label != label else None,
         "internet_msg_id": internet_msg_id,
     }
@@ -281,6 +316,7 @@ async def apply_filing_for_item(
         nested_folders=settings.mail_nested_outlook_folders,
         previous_label=item.get("filed_label"),
         internet_msg_id=item.get("internet_msg_id"),
+        layout=settings.mail_layout,
     )
 
     if not action.apply_external:
@@ -484,6 +520,7 @@ async def apply_filing_batch_for_items(
             nested_folders=settings.mail_nested_outlook_folders,
             previous_label=item.get("filed_label"),
             internet_msg_id=item.get("internet_msg_id"),
+            layout=settings.mail_layout,
         )
         action_by_id[item_id] = action
         if not action.apply_external:
@@ -807,7 +844,7 @@ async def sync_folder_feedback(
 
     cfg = _load_account_config(account)
     folder_ids = cfg.get("folder_ids") if isinstance(cfg.get("folder_ids"), dict) else {}
-    fmap = feedback_folder_map(settings.mail_label_prefix)
+    fmap = feedback_folder_map(settings.mail_label_prefix, layout=settings.mail_layout)
 
     try:
         moves: list[FolderFeedbackMove] = await scan_fn(
@@ -836,8 +873,35 @@ async def sync_folder_feedback(
         if not prev_label or prev_label == move.new_label:
             continue
 
-        # Update local mail_items row to match the folder the user moved it into.
-        if move.moved_external_id and move.moved_external_id != str(row["external_id"]):
+        # In minimal layout, `Noise` is a drop-box: learn the rule, then sweep the email to Archive.
+        final_label = move.new_label
+        final_ext_id = move.moved_external_id or str(row["external_id"])
+        if (
+            settings.mail_layout == "minimal"
+            and move.new_category == "noise"
+            and move.new_label == "Noise"
+            and move.message_ref
+        ):
+            file_fn = getattr(provider, "file_message", None)
+            if file_fn is not None:
+                try:
+                    moved = await file_fn(
+                        message_ref=move.message_ref,
+                        destination_folder="Archive",
+                    )
+                    final_label = "Archive"
+                    if isinstance(moved, dict) and moved.get("message_ref") and account["provider"] == "ms_graph":
+                        final_ext_id = str(moved["message_ref"])
+                except Exception as exc:
+                    logger.warning(
+                        "Failed sweeping Noise drop-box item %s to Archive for %s: %s",
+                        row["id"],
+                        account["label"],
+                        exc,
+                    )
+
+        # Update local mail_items row to match the final destination folder.
+        if final_ext_id and final_ext_id != str(row["external_id"]):
             await db.execute(
                 """
                 UPDATE mail_items
@@ -845,7 +909,7 @@ async def sync_folder_feedback(
                     filing_status = 'filed', filing_error = NULL
                 WHERE id = ? AND user_id = ?
                 """,
-                (move.moved_external_id, move.new_category, move.new_label, row["id"], owner_id),
+                (final_ext_id, move.new_category, final_label, row["id"], owner_id),
             )
         else:
             await db.execute(
@@ -855,7 +919,7 @@ async def sync_folder_feedback(
                     filing_status = 'filed', filing_error = NULL
                 WHERE id = ? AND user_id = ?
                 """,
-                (move.new_category, move.new_label, row["id"], owner_id),
+                (move.new_category, final_label, row["id"], owner_id),
             )
 
         rule_created = None

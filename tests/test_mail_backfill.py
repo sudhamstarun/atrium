@@ -336,3 +336,153 @@ async def test_mail_backfill_sweep_job_end_to_end_and_cursor_isolation(make_clie
     # autopilot/status exposes backfill_last_run for Mail Ops progress card
     st = (await client.get("/v1/mail/autopilot/status", headers=AUTH_HEADERS)).json()
     assert st["backfill_last_run"]["job_id"] == job_id
+
+
+async def test_graph_backfill_ids_batch_and_count() -> None:
+    store = EnvSecretStore(
+        initial={
+            "op://Atrium/Microsoft Entra/client_id": "client-123",
+            "op://Atrium/Mail - outlook/msal_cache": "cache",
+        }
+    )
+    fake_cache = MagicMock()
+    fake_cache.has_state_changed = False
+    fake_app = MagicMock()
+    fake_app.get_accounts.return_value = [{"username": "me@outlook.com"}]
+    fake_app.acquire_token_silent.return_value = {"access_token": "tok"}
+
+    seen_urls: list[str] = []
+    batch_attempts: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen_urls.append(url)
+        if "$batch" in url:
+            payload = json.loads(request.content.decode())
+            req_ids = [r["url"].split("/me/messages/")[1].split("?")[0] for r in payload["requests"]]
+            batch_attempts.append(req_ids)
+            responses = []
+            for r in payload["requests"]:
+                mid = r["url"].split("/me/messages/")[1].split("?")[0]
+                if mid == "m-gone":
+                    responses.append({"id": r["id"], "status": 404, "body": {}})
+                elif mid == "m-retry" and len(batch_attempts) == 1:
+                    responses.append({"id": r["id"], "status": 429, "headers": {"Retry-After": "0"}, "body": {}})
+                else:
+                    responses.append(
+                        {
+                            "id": r["id"],
+                            "status": 200,
+                            "body": {
+                                "id": mid,
+                                "subject": f"Subj {mid}",
+                                "from": {"emailAddress": {"address": "a@example.com"}},
+                                "receivedDateTime": "2026-12-01T10:00:00Z",
+                                "body": {"contentType": "text", "content": "Hello"},
+                            },
+                        }
+                    )
+            return httpx.Response(200, json={"responses": responses})
+        if "%24count=true" in url or "$count=true" in url:
+            assert request.headers.get("ConsistencyLevel") == "eventual"
+            return httpx.Response(200, json={"@odata.count": 1435, "value": [{"id": "m1"}]})
+        if "page=2" in url:
+            return httpx.Response(200, json={"value": [{"id": "m-gone"}, {"id": "m-retry"}]})
+        return httpx.Response(
+            200,
+            json={
+                "value": [{"id": "m1"}],
+                "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?page=2",
+            },
+        )
+
+    prov = MsGraphMailProvider(
+        label="outlook",
+        email_address="me@outlook.com",
+        secret_ref="op://Atrium/Mail - outlook/msal_cache",
+        client_id_ref="op://Atrium/Microsoft Entra/client_id",
+        secret_store=store,
+        transport=httpx.MockTransport(handler),
+    )
+    since = datetime.now(timezone.utc) - timedelta(days=180)
+    with (
+        patch("atrium.modules.mail.providers.ms_graph.msal.SerializableTokenCache", return_value=fake_cache),
+        patch("atrium.modules.mail.providers.ms_graph.msal.PublicClientApplication", return_value=fake_app),
+        patch("atrium.modules.mail.providers.ms_graph.asyncio.sleep", return_value=None),
+    ):
+        ids = await prov.list_inbox_ids_since(since=since)
+        assert ids == ["m1", "m-gone", "m-retry"]
+
+        msgs = await prov.fetch_inbox_messages_by_ids(ids=ids)
+        assert [m.external_id for m in msgs] == ["m1", "m-retry"]
+        assert batch_attempts == [["m1", "m-gone", "m-retry"], ["m-retry"]]
+
+        _page, _next, total_est = await prov.list_inbox_page_since(since=since, page_size=5)
+        assert total_est == 1435
+
+
+async def test_minimal_noise_dropbox_learns_rule_and_sweeps_to_archive(tmp_path) -> None:
+    from atrium.modules.mail.filing import feedback_folder_map
+
+    fmap = feedback_folder_map("Atrium", layout="minimal")
+    assert fmap == {"finance": "Records", "reading": "Reading", "noise": "Noise"}
+    assert "Archive" not in fmap.values()
+
+    settings = make_settings(
+        tmp_path,
+        mail_filing_mode="auto_file",
+        mail_auto_learn_moves=True,
+        mail_layout="minimal",
+        mail_draft_folder_name="Draft",
+    )
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        acct = await add_mail_account(
+            db,
+            label="gmail",
+            provider="imap",
+            email_address="me@gmail.com",
+            secret_ref="op://Atrium/Mail - gmail/password",
+            filing_mode="auto_file",
+        )
+        now = utc_now_iso()
+        await db.execute(
+            "INSERT INTO mail_items (id, user_id, account_id, external_id, internet_msg_id, sender, sender_email, sender_domain, subject, snippet, category, confidence, urgency, summary, dismissed, filed_label, triaged_at) "
+            "VALUES ('n1', 'usr_admin', ?, '42', '<n1@ex.com>', 'Promo <spammer@shop.example>', 'spammer@shop.example', 'shop.example', 'Flash sale', 'Buy', 'needs_attention', 0.9, 3, 'Sale', 0, 'INBOX', ?)",
+            (acct["id"], now),
+        )
+
+        swept: list[dict[str, Any]] = []
+
+        class _NoiseDropBox:
+            async def scan_folder_feedback(self, **kwargs):
+                assert kwargs["folder_map"]["noise"] == "Noise"
+                return [
+                    FolderFeedbackMove(
+                        item_id="n1",
+                        new_category="noise",
+                        new_label="Noise",
+                        message_ref="99:42:Noise",
+                    )
+                ]
+
+            async def file_message(self, **kwargs):
+                swept.append(kwargs)
+                return {"message_ref": "99:100:[Gmail]/All Mail", "destination_folder": "Archive"}
+
+        learned = await sync_folder_feedback(db, account=acct, provider=_NoiseDropBox(), settings=settings)
+        assert len(learned) == 1
+        assert learned[0]["new_category"] == "noise"
+        assert swept == [{"message_ref": "99:42:Noise", "destination_folder": "Archive"}]
+
+        item = await db.fetchone("SELECT category, filed_label FROM mail_items WHERE id = 'n1'")
+        assert item["category"] == "noise"
+        assert item["filed_label"] == "Archive"
+
+        rule = await db.fetchone("SELECT pattern, category, source FROM mail_rules WHERE pattern = 'spammer@shop.example'")
+        assert rule["category"] == "noise"
+        assert rule["source"] == "mailbox_move"
+    finally:
+        await db.close()
+

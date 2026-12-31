@@ -723,6 +723,8 @@ class MsGraphMailProvider:
                         action.child_folder,
                         dict(folder_ids or {}),
                     )
+                elif action.folder_name.lower() == "archive":
+                    dest_id = "archive"
                 else:
                     dest_id, updated_folder_ids = await self._ensure_folder_id(
                         client,
@@ -839,6 +841,7 @@ class MsGraphMailProvider:
                                 new_category=category,
                                 new_label=label,
                                 moved_external_id=mid or None,
+                                message_ref=mid or None,
                             )
                         )
         return moves
@@ -1518,6 +1521,159 @@ class MsGraphMailProvider:
                 next_url = data.get("@odata.nextLink")
         return entries
 
+    @staticmethod
+    def _raw_message_from_graph_item(item: dict[str, Any], *, max_body_chars: int) -> RawMessage | None:
+        msg_id = str(item.get("id") or "")
+        if not msg_id:
+            return None
+        body_obj = item.get("body") or {}
+        ctype = (body_obj.get("contentType") or "text").lower()
+        raw_content = body_obj.get("content") or item.get("bodyPreview") or ""
+        body_text = clean_and_truncate(raw_content, is_html=(ctype == "html"), max_chars=max_body_chars)
+        snippet = (item.get("bodyPreview") or "").strip() or make_snippet(body_text)
+        formatted_sender = _format_sender(item)
+        raw_addr = ((item.get("from") or {}).get("emailAddress") or {}).get("address") or ""
+        sender_email, sender_domain = parse_sender_identity(raw_addr or formatted_sender)
+        is_bulk, unsubscribe_url, in_reply_to, references = _extract_graph_headers(item)
+        imsg_id = item.get("internetMessageId")
+        raw_web_link = str(item.get("webLink") or "").strip()
+        return RawMessage(
+            external_id=msg_id,
+            internet_msg_id=imsg_id,
+            in_reply_to=in_reply_to,
+            references=references,
+            thread_root_id=extract_thread_root_id(imsg_id, in_reply_to, references),
+            sender=formatted_sender,
+            sender_email=sender_email,
+            sender_domain=sender_domain,
+            reply_to=_extract_reply_to(item),
+            to_addresses=_format_recipients(item.get("toRecipients")),
+            cc_addresses=_format_recipients(item.get("ccRecipients")),
+            web_link=raw_web_link if raw_web_link.lower().startswith("https://") else None,
+            has_attachments=bool(item.get("hasAttachments")),
+            is_bulk=is_bulk,
+            unsubscribe_url=unsubscribe_url,
+            subject=(item.get("subject") or "").strip() or "(no subject)",
+            body_text=body_text,
+            received_at=item.get("receivedDateTime"),
+            snippet=make_snippet(snippet),
+        )
+
+    async def list_inbox_ids_since(self, *, since: datetime) -> list[str]:
+        """List all INBOX ImmutableIds received on/after `since` without touching delta cursors.
+
+        Snapshots the full ID list up front so moving messages out of INBOX during
+        `mail.backfill_sweep` can never cause Graph `$skip` pagination to skip emails.
+        """
+        access_token = await self._acquire_access_token()
+        headers = self._headers(access_token)
+        since_iso = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        flt = quote(f"receivedDateTime ge {since_iso}", safe="")
+        next_url: str | None = (
+            f"{GRAPH_BASE_URL}/me/mailFolders/inbox/messages"
+            f"?$filter={flt}&$select=id&$orderby=receivedDateTime desc&$top=100"
+        )
+        seen: set[str] = set()
+        ids: list[str] = []
+        async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
+            while next_url:
+                resp = await client.get(next_url, headers=headers)
+                if resp.status_code >= 400:
+                    raise MailProviderError(
+                        f"Microsoft Graph backfill ID list failed (HTTP {resp.status_code}): {resp.text[:300]}"
+                    )
+                data = resp.json()
+                for item in data.get("value") or []:
+                    mid = str(item.get("id") or "")
+                    if mid and mid not in seen:
+                        seen.add(mid)
+                        ids.append(mid)
+                next_url = data.get("@odata.nextLink")
+        return ids
+
+    async def fetch_inbox_messages_by_ids(
+        self,
+        *,
+        ids: list[str],
+        max_body_chars: int = 1500,
+    ) -> list[RawMessage]:
+        """Fetch messages by ImmutableId using Graph `$batch` (max 20/call) with 429 retry."""
+        if not ids:
+            return []
+        access_token = await self._acquire_access_token()
+        headers = self._headers(access_token, json_body=True)
+        sel = (
+            "id,internetMessageId,subject,from,replyTo,toRecipients,ccRecipients,"
+            "receivedDateTime,bodyPreview,body,internetMessageHeaders,webLink,hasAttachments"
+        )
+        sub_headers = {
+            "Prefer": f'{IMMUTABLE_ID_PREFER}, outlook.body-content-type="text"',
+            "Accept": "application/json",
+        }
+        messages_by_id: dict[str, RawMessage] = {}
+        async with httpx.AsyncClient(timeout=45.0, transport=self._transport) as client:
+            for start in range(0, len(ids), 20):
+                chunk = ids[start : start + 20]
+                pending = list(chunk)
+                for attempt in range(2):
+                    if not pending:
+                        break
+                    reqs = [
+                        {
+                            "id": str(idx),
+                            "method": "GET",
+                            "url": f"/me/messages/{quote(mid, safe='')}?$select={sel}",
+                            "headers": sub_headers,
+                        }
+                        for idx, mid in enumerate(pending)
+                    ]
+                    resp = await client.post(
+                        f"{GRAPH_BASE_URL}/$batch",
+                        headers=headers,
+                        json={"requests": reqs},
+                    )
+                    if resp.status_code == 429 and attempt == 0:
+                        wait_s = min(max(float(resp.headers.get("Retry-After") or "2"), 1.0), 10.0)
+                        await asyncio.sleep(wait_s)
+                        continue
+                    if resp.status_code >= 400:
+                        raise MailProviderError(
+                            f"Microsoft Graph backfill $batch failed (HTTP {resp.status_code}): {resp.text[:300]}"
+                        )
+                    retry_ids: list[str] = []
+                    retry_wait = 0.0
+                    for sub in resp.json().get("responses") or []:
+                        raw_idx = sub.get("id")
+                        try:
+                            mid = pending[int(raw_idx)]
+                        except (TypeError, ValueError, IndexError):
+                            continue
+                        status = int(sub.get("status") or 0)
+                        if status == 200:
+                            parsed = self._raw_message_from_graph_item(
+                                sub.get("body") or {},
+                                max_body_chars=max_body_chars,
+                            )
+                            if parsed is not None:
+                                messages_by_id[mid] = parsed
+                        elif status in (429, 503, 504) and attempt == 0:
+                            retry_ids.append(mid)
+                            ra = (sub.get("headers") or {}).get("Retry-After") or (sub.get("headers") or {}).get("retry-after")
+                            try:
+                                retry_wait = max(retry_wait, float(ra))
+                            except (TypeError, ValueError):
+                                retry_wait = max(retry_wait, 2.0)
+                        elif status == 404:
+                            continue
+                        elif status >= 400:
+                            raise MailProviderError(
+                                f"Microsoft Graph backfill message fetch failed (HTTP {status})"
+                            )
+                    pending = retry_ids
+                    if pending and attempt == 0:
+                        await asyncio.sleep(min(max(retry_wait, 1.0), 10.0))
+        return [messages_by_id[mid] for mid in ids if mid in messages_by_id]
+
     async def list_inbox_page_since(
         self,
         *,
@@ -1533,19 +1689,22 @@ class MsGraphMailProvider:
         since_iso = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
             if next_url is None:
+                flt = quote(f"receivedDateTime ge {since_iso}", safe="")
                 c_resp = await client.get(
-                    f"{GRAPH_BASE_URL}/me/mailFolders/inbox/messages/$count?$filter={quote(f'receivedDateTime ge {since_iso}', safe='')}",
+                    f"{GRAPH_BASE_URL}/me/mailFolders/inbox/messages?$top=1&$count=true&$filter={flt}&$select=id",
                     headers={**self._headers(access_token), "ConsistencyLevel": "eventual"},
                 )
-                if c_resp.status_code == 200 and c_resp.text.strip().isdigit():
-                    total_estimate = int(c_resp.text.strip())
+                if c_resp.status_code == 200:
+                    raw_count = c_resp.json().get("@odata.count")
+                    if isinstance(raw_count, int):
+                        total_estimate = raw_count
                 sel = (
                     "id,internetMessageId,subject,from,replyTo,toRecipients,ccRecipients,"
                     "receivedDateTime,bodyPreview,body,internetMessageHeaders,webLink,hasAttachments"
                 )
                 target_url = (
                     f"{GRAPH_BASE_URL}/me/mailFolders/inbox/messages"
-                    f"?$filter={quote(f'receivedDateTime ge {since_iso}', safe='')}"
+                    f"?$filter={flt}"
                     f"&$select={sel}&$orderby=receivedDateTime desc&$top={max(1, min(int(page_size), 50))}"
                 )
             else:
@@ -1559,43 +1718,9 @@ class MsGraphMailProvider:
             data = resp.json()
             messages: list[RawMessage] = []
             for item in data.get("value") or []:
-                msg_id = str(item.get("id") or "")
-                if not msg_id:
-                    continue
-                body_obj = item.get("body") or {}
-                ctype = (body_obj.get("contentType") or "text").lower()
-                raw_content = body_obj.get("content") or item.get("bodyPreview") or ""
-                body_text = clean_and_truncate(raw_content, is_html=(ctype == "html"), max_chars=max_body_chars)
-                snippet = (item.get("bodyPreview") or "").strip() or make_snippet(body_text)
-                formatted_sender = _format_sender(item)
-                raw_addr = ((item.get("from") or {}).get("emailAddress") or {}).get("address") or ""
-                sender_email, sender_domain = parse_sender_identity(raw_addr or formatted_sender)
-                is_bulk, unsubscribe_url, in_reply_to, references = _extract_graph_headers(item)
-                imsg_id = item.get("internetMessageId")
-                raw_web_link = str(item.get("webLink") or "").strip()
-                messages.append(
-                    RawMessage(
-                        external_id=msg_id,
-                        internet_msg_id=imsg_id,
-                        in_reply_to=in_reply_to,
-                        references=references,
-                        thread_root_id=extract_thread_root_id(imsg_id, in_reply_to, references),
-                        sender=formatted_sender,
-                        sender_email=sender_email,
-                        sender_domain=sender_domain,
-                        reply_to=_extract_reply_to(item),
-                        to_addresses=_format_recipients(item.get("toRecipients")),
-                        cc_addresses=_format_recipients(item.get("ccRecipients")),
-                        web_link=raw_web_link if raw_web_link.lower().startswith("https://") else None,
-                        has_attachments=bool(item.get("hasAttachments")),
-                        is_bulk=is_bulk,
-                        unsubscribe_url=unsubscribe_url,
-                        subject=(item.get("subject") or "").strip() or "(no subject)",
-                        body_text=body_text,
-                        received_at=item.get("receivedDateTime"),
-                        snippet=make_snippet(snippet),
-                    )
-                )
+                parsed = self._raw_message_from_graph_item(item, max_body_chars=max_body_chars)
+                if parsed is not None:
+                    messages.append(parsed)
             return messages, data.get("@odata.nextLink"), total_estimate
 
     async def list_draft_trigger_messages(self, *, folder: str = "Atrium/Draft") -> list[DraftTriggerMessage]:

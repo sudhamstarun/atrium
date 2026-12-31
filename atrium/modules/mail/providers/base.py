@@ -179,6 +179,7 @@ class FolderFeedbackMove:
     new_category: str
     new_label: str
     moved_external_id: str | None = None
+    message_ref: str | None = None
 
 
 @dataclass(frozen=True)

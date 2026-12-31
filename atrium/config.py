@@ -79,6 +79,7 @@ class Settings(BaseSettings):
     mail_smart_escalation_confidence: float = Field(default=0.85, ge=0.5, le=1.0)
     mail_otp_expiry_minutes: int = Field(default=15, ge=1, le=1440)
     mail_label_prefix: str = "Atrium"
+    mail_layout: Literal["atrium", "minimal"] = "atrium"
     mail_draft_folder_name: str = "Atrium/Draft"
     mail_flag_min_urgency: int = Field(default=4, ge=1, le=6)
     mail_nested_outlook_folders: bool = True

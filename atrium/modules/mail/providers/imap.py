@@ -1185,6 +1185,8 @@ class ImapMailProvider:
         dest = (destination_folder or "").strip()
         if not dest:
             raise MailProviderError("destination_folder is required.")
+        if dest.lower() == "archive" and "gmail" in self.host.lower():
+            dest = "[Gmail]/All Mail"
         conn: imaplib.IMAP4_SSL | None = None
         try:
             conn = self._connect_and_login(password)
@@ -1315,8 +1317,13 @@ class ImapMailProvider:
                     f"expected {expected_uidvalidity}, got {current_uidvalidity}. Aborting filing."
                 )
 
-            quoted_label = _quote_mailbox(action.label)
-            conn.create(quoted_label)
+            target_label = action.label
+            if target_label.lower() == "archive" and "gmail" in (self.host or "").lower():
+                target_label = "[Gmail]/All Mail"
+            is_same_inbox = target_label.lower() == self.folder.lower()
+            quoted_label = _quote_mailbox(target_label)
+            if not is_same_inbox and target_label != "[Gmail]/All Mail":
+                conn.create(quoted_label)
 
             if action.mark_read:
                 seen_status, seen_data = conn.uid("STORE", uid, "+FLAGS", "(\\Seen)")
@@ -1330,13 +1337,14 @@ class ImapMailProvider:
                 if flag_status != "OK":
                     logger.warning("IMAP UID STORE \\Flagged on %s failed: %s %s", uid, flag_status, flag_data)
 
-            copy_status, copy_data = conn.uid("COPY", uid, quoted_label)
-            if copy_status != "OK":
-                raise MailProviderError(
-                    f"IMAP UID COPY {uid} -> {action.label!r} failed: {copy_status} {copy_data}"
-                )
+            if not is_same_inbox:
+                copy_status, copy_data = conn.uid("COPY", uid, quoted_label)
+                if copy_status != "OK":
+                    raise MailProviderError(
+                        f"IMAP UID COPY {uid} -> {target_label!r} failed: {copy_status} {copy_data}"
+                    )
 
-            if action.previous_label and action.previous_label != action.label:
+            if action.previous_label and action.previous_label != action.label and action.previous_label.lower() != self.folder.lower():
                 self._remove_from_folder_by_msgid_sync(
                     conn,
                     source_folder=self.folder,
@@ -1415,8 +1423,12 @@ class ImapMailProvider:
                             f"IMAP UIDVALIDITY mismatch for {self.folder!r}: "
                             f"expected {expected_uidvalidity}, got {current_uidvalidity}. Aborting filing."
                         )
-                    quoted_label = _quote_mailbox(action.label)
-                    if quoted_label not in created_labels:
+                    target_label = action.label
+                    if target_label.lower() == "archive" and "gmail" in (self.host or "").lower():
+                        target_label = "[Gmail]/All Mail"
+                    is_same_inbox = target_label.lower() == self.folder.lower()
+                    quoted_label = _quote_mailbox(target_label)
+                    if not is_same_inbox and quoted_label not in created_labels and target_label != "[Gmail]/All Mail":
                         conn.create(quoted_label)
                         created_labels.add(quoted_label)
 
@@ -1430,13 +1442,14 @@ class ImapMailProvider:
                     if action.flag_important:
                         conn.uid("STORE", uid, "+FLAGS", "(\\Flagged)")
 
-                    copy_status, copy_data = conn.uid("COPY", uid, quoted_label)
-                    if copy_status != "OK":
-                        raise MailProviderError(
-                            f"IMAP UID COPY {uid} -> {action.label!r} failed: {copy_status} {copy_data}"
-                        )
+                    if not is_same_inbox:
+                        copy_status, copy_data = conn.uid("COPY", uid, quoted_label)
+                        if copy_status != "OK":
+                            raise MailProviderError(
+                                f"IMAP UID COPY {uid} -> {target_label!r} failed: {copy_status} {copy_data}"
+                            )
 
-                    if action.previous_label and action.previous_label != action.label:
+                    if action.previous_label and action.previous_label != action.label and action.previous_label.lower() != self.folder.lower():
                         self._remove_from_folder_by_msgid_sync(
                             conn,
                             source_folder=self.folder,
@@ -1836,6 +1849,7 @@ class ImapMailProvider:
     ) -> list[FolderFeedbackMove]:
         conn: imaplib.IMAP4_SSL | None = None
         present_labels: dict[str, set[str]] = {}
+        label_refs: dict[tuple[str, str], str] = {}
         label_to_category: dict[str, str] = {lbl: cat for cat, lbl in folder_map.items()}
         try:
             conn = self._connect_and_login(password)
@@ -1843,6 +1857,7 @@ class ImapMailProvider:
                 sel_st, _ = conn.select(_quote_mailbox(label), readonly=True)
                 if sel_st != "OK":
                     continue
+                sel_uv = _parse_uidvalidity(conn)
                 s_st, s_data = conn.uid("SEARCH", None, "ALL")
                 if s_st != "OK" or not s_data or not s_data[0]:
                     continue
@@ -1860,7 +1875,10 @@ class ImapMailProvider:
                     matched = by_msgid.get(imsg)
                     if matched is None:
                         continue
-                    present_labels.setdefault(str(matched["id"]), set()).add(label)
+                    mid_str = str(matched["id"])
+                    present_labels.setdefault(mid_str, set()).add(label)
+                    if sel_uv is not None:
+                        label_refs[(mid_str, label)] = encode_imap_ref(sel_uv, str(uid), label)
 
             by_id = {str(r["id"]): r for r in by_msgid.values()}
             moves: list[FolderFeedbackMove] = []
@@ -1879,6 +1897,7 @@ class ImapMailProvider:
                                 item_id=item_id,
                                 new_category=new_cat,
                                 new_label=lbl,
+                                message_ref=label_refs.get((item_id, lbl)),
                             )
                         )
                         break

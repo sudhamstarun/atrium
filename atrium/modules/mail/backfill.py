@@ -610,6 +610,63 @@ async def run_backfill_sweep(
                     await _flush_progress(force=True)
 
             elif account["provider"] == "ms_graph":
+                list_ids_fn = getattr(provider, "list_inbox_ids_since", None)
+                fetch_ids_fn = getattr(provider, "fetch_inbox_messages_by_ids", None)
+                if list_ids_fn is not None and fetch_ids_fn is not None:
+                    msg_ids: list[str] = await list_ids_fn(since=cutoff_dt)
+                    if remaining_cap is not None:
+                        msg_ids = msg_ids[:remaining_cap]
+                    acct_stats["total"] = len(msg_ids)
+                    progress["total"] += len(msg_ids)
+                    await _flush_progress(force=True)
+
+                    for i in range(0, len(msg_ids), batch_size):
+                        chunk = msg_ids[i : i + batch_size]
+                        msgs = await fetch_ids_fn(
+                            ids=chunk,
+                            max_body_chars=ctx.settings.mail_max_body_chars,
+                        )
+                        pending_items = []
+                        for msg in msgs:
+                            if _is_too_fresh(msg.received_at, fresh_cutoff):
+                                acct_stats["skipped"] += 1
+                                acct_stats["processed"] += 1
+                                progress["skipped"] += 1
+                                progress["processed"] += 1
+                                continue
+                            prev_counts = {k: acct_stats[k] for k in ("inserted", "skipped", "rule_hits", "cache_hits")}
+                            item = await _handle_message(
+                                ctx,
+                                account=account,
+                                msg=msg,
+                                cache=cache,
+                                use_bulk_cache=use_bulk_cache,
+                                escalate_smart_model=escalate_smart_model,
+                                filing_mode=filing_mode,
+                                stats=acct_stats,
+                            )
+                            for k, before in prev_counts.items():
+                                progress[k] += acct_stats[k] - before
+                            acct_stats["processed"] += 1
+                            progress["processed"] += 1
+                            if item is not None:
+                                pending_items.append(item)
+                        if pending_items:
+                            outcomes = await apply_filing_batch_for_items(
+                                ctx.db,
+                                account=account,
+                                provider=provider,
+                                items=pending_items,
+                                settings=ctx.settings,
+                                actor="backfill_sweep",
+                            )
+                            prev_fl = {k: acct_stats[k] for k in ("filed", "labeled", "errors")}
+                            _tally_outcomes(outcomes, acct_stats)
+                            for k, before in prev_fl.items():
+                                progress[k] += acct_stats[k] - before
+                        await _flush_progress(force=True)
+                    continue
+
                 page_fn = getattr(provider, "list_inbox_page_since", None)
                 if page_fn is None:
                     acct_summary["error"] = "Graph provider missing backfill helper."
