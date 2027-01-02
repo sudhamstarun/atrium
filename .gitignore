@@ -1,6 +1,7 @@
 # Local runtime state & secrets
 data/
 .env
+deploy/litestream.yml
 *.db
 *.db-wal
 *.db-shm

@@ -1,0 +1,36 @@
+# Compose override for running Slate alongside Atrium on a single Linux VPS.
+# Leaves slate/compose.yml unchanged for local OrbStack development.
+#
+# Usage on the VPS (from the slate repo directory):
+#   docker network create atrium-net   # once, shared with Atrium
+#   docker compose -f compose.yml -f /path/to/atrium/deploy/slate.vps.override.yml up -d --build
+#
+# Expose Terminus privately via Tailscale Serve (Tab S8) or a locked-down HTTPS proxy (physical TRMNL):
+#   tailscale serve --bg --https=2300 http://127.0.0.1:2300
+
+services:
+  web:
+    # Override LAN-wide 0.0.0.0:2300 binding so Terminus is never exposed to the public internet.
+    ports: !override
+      - "127.0.0.1:${HANAMI_PORT:-2300}:${HANAMI_PORT:-2300}"
+
+  database:
+    # Trim memory limit so Atrium + Slate fit comfortably on a 4 GB VPS.
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.0"
+
+  desk-bridge:
+    environment:
+      # Reach Atrium directly over the shared Docker network (no host.docker.internal hairpin).
+      ATRIUM_BASE_URL: "http://atrium:8000"
+    networks:
+      - default
+      - atrium-net
+
+networks:
+  atrium-net:
+    external: true
+    name: atrium-net

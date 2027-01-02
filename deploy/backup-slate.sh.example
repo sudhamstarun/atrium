@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+OUT="/var/backups/slate"
+mkdir -p "$OUT"
+
+set -a
+source /srv/slate/.env
+set +a
+
+docker compose -f /srv/slate/compose.yml -f /srv/atrium/deploy/slate.vps.override.yml \
+  exec -T database pg_dump -U "$DATABASE_USER" -d "$DATABASE_NAME" --format=custom \
+  > "$OUT/terminus-$STAMP.dump"
+
+tar -czf "$OUT/desk-bridge-data-$STAMP.tar.gz" -C /srv/slate/desk-bridge data
+
+rclone copy "$OUT/terminus-$STAMP.dump" backup:YOUR_BACKUP_BUCKET/slate/postgres/
+rclone copy "$OUT/desk-bridge-data-$STAMP.tar.gz" backup:YOUR_BACKUP_BUCKET/slate/desk-bridge/
+
+find "$OUT" -type f -mtime +7 -delete
