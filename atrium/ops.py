@@ -1,7 +1,7 @@
 """Lifecycle helpers for starting, stopping, and inspecting the full Atrium stack.
 
 Coordinates:
-  - Local or remote LLM backend (Splash, remote Mac Studio, or Ollama via `llm-ctl`)
+  - Local or remote LLM backend (hearth / llama.cpp, remote Mac Studio, or Ollama via `llm-ctl`)
   - Atrium FastAPI server (strictly 127.0.0.1:8000, detached with PID + log file)
   - Tailscale Serve private HTTPS proxy (`tailscale serve --bg 8000` / `--https=443 off`)
 """
@@ -338,12 +338,12 @@ def stack_up(
         elif llm["lifecycle"] == "hearth":
             hearth = find_hearth()
             if not hearth:
-                print("Error: `hearth` not found. Start Splash manually or pass --no-llm.", file=sys.stderr)
+                print("Error: `hearth` not found. Start llama-server manually or pass --no-llm.", file=sys.stderr)
                 return 1
             cmd = [hearth, "start"]
             if profile:
                 cmd.extend(["--profile", profile])
-            print(f"Starting Splash ({' '.join(cmd)})...")
+            print(f"Starting llama.cpp ({' '.join(cmd)})...")
             rc = subprocess.call(cmd)
             if rc != 0:
                 return rc
@@ -362,7 +362,7 @@ def stack_up(
         else:
             print(
                 f"Warning: External LLM server at {llm['url']} is not reachable. "
-                "Start it separately (e.g. `splash serve --port 8080 ...`).",
+                "Start it separately (e.g. `llama-server --models-preset ~/.cache/llama.cpp/models.ini --port 8080`).",
                 file=sys.stderr,
             )
 
@@ -465,10 +465,10 @@ def stack_down(
         if lifecycle == "hearth":
             hearth = find_hearth()
             if hearth:
-                print("Stopping Splash (`hearth stop`)...")
+                print("Stopping llama.cpp (`hearth stop`)...")
                 subprocess.call([hearth, "stop"])
             else:
-                print("`hearth` not found; skipping Splash shutdown.")
+                print("`hearth` not found; skipping llama.cpp shutdown.")
         elif lifecycle == "llm-ctl":
             llm_ctl = find_llm_ctl()
             if llm_ctl:

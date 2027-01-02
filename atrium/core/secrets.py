@@ -99,7 +99,8 @@ class OnePasswordSecretStore:
         vault: str = "Atrium",
         *,
         op_binary: str = "op",
-        cache_ttl_seconds: float = 60.0,
+        # Cache secrets for 24h so periodic jobs barely touch 1Password rate limits.
+        cache_ttl_seconds: float = 86400.0,
         service_account_token_file: Path | None = DEFAULT_SA_TOKEN_FILE,
     ) -> None:
         self.vault = vault

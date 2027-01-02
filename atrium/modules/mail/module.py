@@ -374,6 +374,7 @@ class MailModule(AtriumModule):
         settings: Settings,
         scheduler_getter: Callable[[], Scheduler | None] | None = None,
         llm_getter: Callable[[], LLMClient | None] | None = None,
+        fast_llm_getter: Callable[[], LLMClient | None] | None = None,
         provider_factory: ProviderFactory | None = None,
     ) -> None:
         self._db = db
@@ -381,6 +382,7 @@ class MailModule(AtriumModule):
         self._settings = settings
         self._scheduler_getter = scheduler_getter
         self._llm_getter = llm_getter
+        self._fast_llm_getter = fast_llm_getter
         self._provider_factory = provider_factory or default_provider_factory
         self._device_flows: dict[str, dict[str, Any]] = {}
         self._device_flow_tasks: set[asyncio.Task[None]] = set()
@@ -755,7 +757,11 @@ class MailModule(AtriumModule):
             item = await self.get_item_by_id(item_id, user_id=principal.user_id)
             if item is None:
                 raise HTTPException(status_code=404, detail=f"Mail item {item_id!r} not found.")
-            llm = self._llm_getter() if self._llm_getter else None
+            llm = (
+                self._fast_llm_getter()
+                if self._fast_llm_getter is not None
+                else (self._llm_getter() if self._llm_getter else None)
+            )
             if llm is None:
                 raise HTTPException(status_code=503, detail="LLM client is unavailable.")
             await retriage_stored_item(self._db, llm, self._settings, item=item)

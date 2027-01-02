@@ -61,6 +61,18 @@ def create_app(
         )
         await llm.start()
 
+        fast_llm = llm
+        if cfg.has_separate_fast_llm:
+            fast_llm = LLMClient(
+                base_url=cfg.effective_fast_llm_base_url,
+                timeout_seconds=cfg.effective_llm_timeout_seconds,
+                api_key=cfg.fast_llm_api_key if cfg.fast_llm_api_key is not None else cfg.llm_api_key,
+                provider=cfg.effective_fast_llm_provider,
+                max_concurrency=cfg.llm_max_concurrency,
+                transport=llm_transport,
+            )
+            await fast_llm.start()
+
         api_token = await load_api_token(secrets, cfg)
         if not api_token:
             logger.warning(
@@ -81,6 +93,7 @@ def create_app(
                     settings=cfg,
                     scheduler_getter=lambda: scheduler_ref[0],
                     llm_getter=lambda: llm,
+                    fast_llm_getter=lambda: fast_llm,
                     provider_factory=mail_provider_factory,
                 )
             )
@@ -98,7 +111,7 @@ def create_app(
             registry.register(module)
         registry.mount_routers(app)
 
-        scheduler = Scheduler(db=db, llm=llm, registry=registry, settings=cfg)
+        scheduler = Scheduler(db=db, llm=llm, fast_llm=fast_llm, registry=registry, settings=cfg)
         scheduler_ref[0] = scheduler
 
         registry.register_resource(
@@ -115,6 +128,7 @@ def create_app(
         app.state.db = db
         app.state.secrets = secrets
         app.state.llm = llm
+        app.state.fast_llm = fast_llm
         app.state.registry = registry
         app.state.scheduler = scheduler
         app.state.api_token = api_token
@@ -139,6 +153,8 @@ def create_app(
                 yield
         finally:
             await scheduler.stop()
+            if fast_llm is not llm:
+                await fast_llm.close()
             await llm.close()
             await db.close()
 

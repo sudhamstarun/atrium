@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     llm_max_concurrency: int = Field(default=1, ge=1, le=32)
     llm_lifecycle: Literal["auto", "hearth", "llm-ctl", "external"] = "auto"
 
+    # Optional dedicated endpoint for fast background jobs (e.g. Qwen3.5-4B mail triage).
+    fast_llm_provider: Literal["auto", "openai", "ollama"] = "auto"
+    fast_llm_base_url: str | None = None
+    fast_llm_api_key: str | None = None
+
     # Legacy Ollama settings (kept as backward-compatible defaults and fallbacks).
     ollama_url: str = "http://127.0.0.1:11434"
     model: str = "muse-glimmer:30b-mlx"
@@ -63,6 +68,35 @@ class Settings(BaseSettings):
             return self.llm_provider
         parsed = urlparse(self.effective_llm_base_url)
         return "ollama" if parsed.port == 11434 else "openai"
+
+    @property
+    def effective_fast_llm_base_url(self) -> str:
+        """Return the fast-job LLM base URL, falling back to the primary endpoint."""
+        raw = (self.fast_llm_base_url or "").strip()
+        if raw:
+            return raw.rstrip("/")
+        return self.effective_llm_base_url
+
+    @property
+    def effective_fast_llm_provider(self) -> Literal["openai", "ollama"]:
+        """Resolve the fast-job LLM provider, inferring Ollama on port 11434."""
+        if not (self.fast_llm_base_url or "").strip() and self.fast_llm_provider == "auto":
+            return self.effective_llm_provider
+        if self.fast_llm_provider != "auto":
+            return self.fast_llm_provider
+        parsed = urlparse(self.effective_fast_llm_base_url)
+        return "ollama" if parsed.port == 11434 else "openai"
+
+    @property
+    def has_separate_fast_llm(self) -> bool:
+        """Return True when fast jobs use a different endpoint or provider than primary chat."""
+        if not (self.fast_llm_base_url or "").strip():
+            return False
+        return (
+            self.effective_fast_llm_base_url != self.effective_llm_base_url
+            or self.effective_fast_llm_provider != self.effective_llm_provider
+            or (self.fast_llm_api_key is not None and self.fast_llm_api_key != self.llm_api_key)
+        )
 
     db_path: Path = _DEFAULT_DB_PATH
 

@@ -43,6 +43,7 @@ class JobContext:
     registry: ModuleRegistry
     settings: Settings
     payload: dict[str, Any]
+    fast_llm: LLMClient | None = None
 
     async def complete_chat(
         self,
@@ -80,10 +81,17 @@ class JobContext:
         Uses Ollama `/api/chat` when connected to Ollama, and OpenAI
         `/v1/chat/completions` (`response_format=json_object`) otherwise.
         """
+        effective_model = model or self.settings.fast_model
         effective_think = self.settings.fast_model_think if think is None else think
         effective_num_ctx = self.settings.fast_model_num_ctx if num_ctx is None else num_ctx
-        return await self.llm.complete_json(
-            model=model or self.settings.fast_model,
+        # Route default/fast-model calls to fast_llm; explicit escalation models stay on primary llm.
+        target_llm = (
+            self.fast_llm
+            if self.fast_llm is not None and effective_model == self.settings.fast_model
+            else self.llm
+        )
+        return await target_llm.complete_json(
+            model=effective_model,
             messages=messages,
             priority=Priority.LOW,
             temperature=temperature,
@@ -110,9 +118,11 @@ class Scheduler:
         llm: LLMClient,
         registry: ModuleRegistry,
         settings: Settings,
+        fast_llm: LLMClient | None = None,
     ) -> None:
         self.db = db
         self.llm = llm
+        self.fast_llm = fast_llm
         self.registry = registry
         self.settings = settings
         self._loop_tasks: list[asyncio.Task[None]] = []
@@ -296,6 +306,7 @@ class Scheduler:
                 job_id=job_id,
                 db=self.db,
                 llm=self.llm,
+                fast_llm=self.fast_llm,
                 registry=self.registry,
                 settings=self.settings,
                 payload=payload,
