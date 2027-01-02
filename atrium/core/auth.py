@@ -33,7 +33,7 @@ ADMIN_DEFAULT_SLUG = "admin"
 
 ALL_ADMIN_SCOPES: frozenset[str] = frozenset({"*"})
 DEFAULT_MEMBER_SCOPES: frozenset[str] = frozenset(
-    {"chat", "mail:read", "mail:write", "jobs", "approvals", "audit"}
+    {"chat", "mail:read", "mail:write", "tasks:read", "tasks:write", "jobs", "approvals", "audit"}
 )
 VALID_SCOPES: tuple[str, ...] = (
     "*",
@@ -41,6 +41,8 @@ VALID_SCOPES: tuple[str, ...] = (
     "mcp",
     "mail:read",
     "mail:write",
+    "tasks:read",
+    "tasks:write",
     "chat",
     "jobs",
     "approvals",

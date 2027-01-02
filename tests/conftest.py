@@ -193,6 +193,7 @@ async def make_client(tmp_path: Path):
         extra_modules: list[Any] | None = None,
         secret_store: Any | None = None,
         mail_provider_factory: Any | None = None,
+        task_provider_factory: Any | None = None,
     ) -> tuple[httpx.AsyncClient, Any]:
         cfg = settings or make_settings(tmp_path)
         mock_transport = transport or make_ollama_transport()
@@ -202,6 +203,7 @@ async def make_client(tmp_path: Path):
             llm_transport=mock_transport,
             secret_store=secret_store,
             mail_provider_factory=mail_provider_factory,
+            task_provider_factory=task_provider_factory,
         )
         # Run lifespan enter & exit inside one dedicated task so anyio TaskGroup
         # cancel scopes (used by MCP StreamableHTTPSessionManager) unwind cleanly.

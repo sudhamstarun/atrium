@@ -122,6 +122,12 @@ class Settings(BaseSettings):
     draft_model: str | None = None
     mail_style_path: Path = Path("data/mail_style.md")
 
+    # Tasks pillar (provider-agnostic task sync & reversible writes; never permanently deletes)
+    tasks_enabled: bool = True
+    tasks_sync_interval_seconds: float = Field(default=300.0, ge=0.0)
+    tasks_default_timezone: str = "UTC"
+    tasks_api_timeout_seconds: float = Field(default=15.0, gt=0)
+
     max_tool_iterations: int = Field(default=8, ge=1, le=32)
     default_system_prompt: str = (
         "You are Atrium, a private local-first personal AI assistant running on the user's Mac. "

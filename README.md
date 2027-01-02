@@ -18,6 +18,10 @@ Private, local-first personal AI backend running on macOS (Python 3.13 via `uv`,
   - **Zero-UI Move Learning:** Dragging mis-sorted mail into another `Atrium/*` folder in Apple Mail or Outlook Android auto-learns a `sender_email` rule (`source="mailbox_move"`, excluding `security_otp`).
   - **Hardened Attachment Extractor:** Magic-byte sniffing, PDF subprocess (`20s` / `64 MB`), Office XML (`20 MB` cap), paginated text/ICS/CSV/HTML/EML, and image resize/bomb guard (`<= 1568 px` / `<= 3 MB`).
   - **Zero send / permanent-delete capability:** No `smtplib`, no `Mail.Send`, no Graph HTTP `DELETE`.
+- **Pillar #2 — Provider-Agnostic Tasks Module (`TickTick Open API v1`):**
+  - **SQLite Sync Cache (`tasks.sync`):** Syncs connected task accounts every 5 minutes so `GET /v1/tasks/today` answers quickly without rate-limit pressure.
+  - **Dual Front Doors (MCP + REST):** Exposes `tasks.list_projects`, `tasks.list_today`, `tasks.find_tasks`, and reversible `safe_write` tools (`tasks.create_task`, `tasks.update_task`, `tasks.complete_task`, `tasks.sync`) plus MCP resource `atrium://tasks/today`.
+  - **Least-Privilege Auth & Safety:** Separate `tasks:read` and `tasks:write` PAT scopes, 1Password storage (`op://Atrium/Tasks - <label>/token`), and zero permanent-delete tools.
 
 ## Quick Start
 
@@ -84,6 +88,20 @@ uv run atrium mail sync
 uv run atrium mail remove <label>
 ```
 
+### 4. Connect Task Accounts (TickTick)
+
+```bash
+# Personal API Token (TickTick Web -> Settings -> Account -> API Token)
+uv run atrium tasks add-ticktick --label ticktick --timezone Asia/Hong_Kong
+
+# Or OAuth 2.0 loopback flow (developer.ticktick.com/manage)
+uv run atrium tasks add-ticktick --label ticktick --timezone Asia/Hong_Kong --oauth
+
+uv run atrium tasks list
+uv run atrium tasks sync
+uv run atrium tasks remove ticktick
+```
+
 ## Connecting AI Agents via MCP
 
 ### Local Stdio Bridge (`pi`, Claude Desktop, Cursor, Antigravity)
@@ -133,6 +151,7 @@ uv run atrium mail remove <label>
 - `GET /v1/mail/accounts/{label}/folders`, `POST /v1/mail/accounts/{label}/messages/search`, `GET /v1/mail/accounts/{label}/messages/{ref}`
 - `GET /v1/mail/accounts/{label}/messages/{ref}/attachments/{index}`, `POST /v1/mail/accounts/{label}/messages/{ref}/labels`, `POST /v1/mail/accounts/{label}/messages/{ref}/file`, `POST /v1/mail/accounts/{label}/drafts`
 - `GET /v1/mail/accounts`, `POST /v1/mail/accounts/gmail`, `PATCH/DELETE /v1/mail/accounts/{id}`, `POST /v1/mail/accounts/outlook/device-flow/start`, `GET /v1/mail/accounts/outlook/device-flow/{flow_id}`, `POST /v1/mail/sync`
+- `GET /v1/tasks/today`, `GET /v1/tasks/items`, `GET /v1/tasks/projects`, `GET /v1/tasks/accounts`, `POST /v1/tasks/sync`, `POST /v1/tasks/items`, `PATCH /v1/tasks/items/{id}`, `POST /v1/tasks/items/{id}/complete`
 
 ## Mac Studio 24/7 Migration Checklist
 
@@ -147,3 +166,4 @@ uv run atrium mail remove <label>
 - `atrium://system/status`
 - `atrium://jobs/recent`
 - `atrium://mail/digest`
+- `atrium://tasks/today`

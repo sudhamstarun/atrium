@@ -25,6 +25,7 @@ from atrium.core.security import AuthMiddleware, load_api_token
 from atrium.mcp.server import build_mcp_http_app
 from atrium.modules.mail.module import MailModule, ProviderFactory
 from atrium.modules.system import SystemModule
+from atrium.modules.tasks.module import TaskProviderFactory, TasksModule
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,7 @@ def create_app(
     llm_transport: httpx.AsyncBaseTransport | None = None,
     secret_store: SecretStore | None = None,
     mail_provider_factory: ProviderFactory | None = None,
+    task_provider_factory: TaskProviderFactory | None = None,
 ) -> FastAPI:
     """Construct the Atrium FastAPI app with optional test overrides."""
     cfg = settings or Settings()
@@ -80,6 +82,16 @@ def create_app(
                     scheduler_getter=lambda: scheduler_ref[0],
                     llm_getter=lambda: llm,
                     provider_factory=mail_provider_factory,
+                )
+            )
+        if cfg.tasks_enabled:
+            registry.register(
+                TasksModule(
+                    db=db,
+                    secret_store=secrets,
+                    settings=cfg,
+                    scheduler_getter=lambda: scheduler_ref[0],
+                    provider_factory=task_provider_factory,
                 )
             )
         for module in extra_modules or []:
